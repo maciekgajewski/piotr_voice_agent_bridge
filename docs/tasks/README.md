@@ -10,15 +10,16 @@ Priority is the table order. Status is `planned`, `in progress`, `blocked` or
 | T-003 | Bridge core against a fake hub and the FakeBackend | planned |
 | T-004 | Grok webhook backend and the `/reply` endpoint (fake HTTP) | planned |
 | T-005 | Grok dry-run gate (waits for M-1/M-2; stop if the median is over 45 s) | planned |
-| T-006 | openclaw adapter, tested only against a fake server | planned |
+| T-006 | openclaw adapter, tested only against a fake server and the FakeBackend contract suite | planned |
 | T-007 | openclaw dry run (waits for M-3) | planned |
 | T-008 | Deploy the bridge (needs Maciej's go) | planned |
-| T-009 | Hardware acceptance (needs Maciej's go) | planned |
+| T-009 | Hardware acceptance, run once per backend (needs Maciej's go) | planned |
 | T-010 | Docs (needs Maciej's go) | planned |
 
-M-1, M-2 and M-3 are steps Maciej does himself (create the Ryszard bot and
-webhook, store the webhook key, enable the openclaw endpoint and store its
-credential). They are not tasks in this repo.
+M-1 and M-2 are steps Maciej does himself (create the Ryszard bot and
+webhook, and store the webhook key). M-3 is done by Maciej or the openclaw
+account owner (enable the openclaw endpoint, create the restricted voice
+agent, and store the credential). They are not tasks in this repo.
 
 ## Carry-forwards
 

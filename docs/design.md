@@ -127,7 +127,7 @@ Public docs (docs.openclaw.ai, read 29 Nov 2026):
 - the gateway's auth mode;
 - the agent ids, and which model the agents use. If the agent uses a cloud
   model, text still leaves the host, which is a privacy point for Maciej;
-- the latency, which depends on the model: an estimate of 3–15 s, versus
+- the latency, which depends on the model: an estimate of 5–20 s, versus
   20–60 s for Grok;
 - the version.
 
@@ -169,7 +169,7 @@ provider charges. Latency: an estimate of 5–20 s end to end.
 - **Openclaw:** the text stays on the host only if its agent uses a local
   model; otherwise it goes to that agent's provider.
 - **No inbound exposure:**
-  - the bridge only makes outbound calls;
+  - the bridge only makes outbound calls, plus loopback-only replies;
   - the reply endpoint is `127.0.0.1`;
   - the hub stays private and is never exposed to the internet;
   - **no firewall changes**, and any future one goes through Maciej and the

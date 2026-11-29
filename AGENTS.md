@@ -70,7 +70,7 @@ number.
 3. Run `make check` locally before pushing.
 4. Every PR gets a Codex review in read-only mode
    (`codex exec --sandbox read-only`) on the PR diff. Codex never commits or
-   pushes. Fix what it finds.
+   pushes, and never runs with the bypass flag. Fix what it finds.
 5. Every PR is then reviewed by a fresh, independent, one-off reviewer agent
    that has not worked on the task. Fix all findings and re-review until clean.
    Record the outcome in `log.md`.
@@ -109,12 +109,12 @@ pushes to `main`.
 
 ## Hard limits
 
-- Do not modify `~/src/piotr_voice_hub`, `~/src/piotr_the_ai_server`, or the
-  hub's running containers.
+- Do not modify the voice hub or AI server checkouts, or the hub's running
+  containers.
 - Do not start, stop or reconfigure openclaw, and do not read its files. It is
   a separate service under a separate account.
 - Do not record audio. Never change volume.
-- Do not write under `~maciek`.
+- Do not write in Maciej's home directory.
 - Do not run `sudo`. If a task needs it, ask Maciej to run the exact command.
 - Do not run host-wide Docker cleanup. Do not use `docker compose down` on
   other projects.
