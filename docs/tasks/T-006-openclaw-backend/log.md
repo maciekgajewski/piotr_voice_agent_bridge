@@ -1,0 +1,43 @@
+# T-006 log
+
+- Planned the openclaw chat-completions backend, tested only against a
+  fake HTTP server on an ephemeral loopback port. Interpretations (flag
+  if a later design change is needed):
+  - The payload is `model: "openclaw/voice"`, `stream: false`, and
+    messages: a short system prompt, then history, then the latest text.
+    Speaker, area, satellite, and follow_up are not sent (the contract
+    suite documents this difference from Grok).
+  - Production timeout is the fixed 85 s already required by the config
+    loader. The constructor accepts a shorter `timeout_s` for tests. The
+    deadline starts at `submit` and is enforced with a watchdog that
+    closes the connection when either the injected clock or wall time
+    expires, so the contract suite can advance the test clock.
+  - Non-200 (including an unfollowed 3xx) is `refused`; connection or
+    HTTP-parse errors (`HTTPException`, `UnicodeEncodeError`) are
+    `unreachable`; a deadline miss is `timeout`; an oversize body is
+    `refused`.
+  - Auth is `OPENCLAW_TOKEN`. The client uses `http.client` directly, so
+    it ignores proxies and does not follow redirects.
+  - `supports_late_reply` is false: the answer is in the HTTP response
+    and the adapter times out at 85 s, before the core's 90 s fallback.
+
+- Implemented ``OpenclawBackend``. ``submit`` returns quickly and POSTs
+  a non-streaming chat-completions request on a worker thread. Auth is
+  a Bearer token; the client uses ``http.client`` (no proxy, no
+  redirects). A watchdog-style poll closes the connection when either
+  the injected clock or wall time reaches the deadline, so the contract
+  suite can expire a request by advancing the test clock. Production
+  timeout is 85 s; tests may pass a shorter value. The constructor
+  rejects a non-loopback ``base_url``. An ``X-Utterance-Id`` header
+  correlates in-flight requests for the fake server (unknown headers
+  are ignored by a compliant endpoint).
+
+  ``make check``: 163 passed, 4 skipped.
+
+  Mutation (temporary removal of the ``HTTPException`` /
+  ``UnicodeEncodeError`` mapping and of the ``_post`` outer
+  ``except`` / default ``unreachable`` report, then restored):
+  ``test_malformed_response_is_unreachable`` fails
+  (``http.client.BadStatusLine: garbage`` on the worker thread;
+  ``on_failure`` is not delivered). The caplog assertion checks that a
+  successful run's log has no exception text and no token.
