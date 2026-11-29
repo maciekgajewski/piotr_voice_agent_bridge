@@ -245,15 +245,21 @@ class BackendContractSuite:
                 HistoryTurn(role="user", text="Jak jest na dworze?"),
                 HistoryTurn(role="assistant", text="Pada."),
             )
-            utterance = sample_utterance(speaker="Anna", history=history)
+            utterance = Utterance(
+                utterance_id="utt-1",
+                satellite="sat-a",
+                area="study",
+                text="Cześć.",
+                speaker="Anna",
+                follow_up=True,
+                history=history,
+            )
             harness.backend.submit(utterance)
             harness.server.gate.open()
             harness.server.wait_received(1)
-            received = harness.server.received[0]
-            assert received.speaker == "Anna", "speaker Anna must reach the transport"
-            assert received.history == history
-            assert received.utterance_id == "utt-1"
-            assert received.text == "Cześć."
+            assert harness.server.received[0] == utterance, (
+                "full utterance (speaker Anna, follow_up, area, satellite) must reach the transport"
+            )
 
     def test_async_failure_after_submit(self) -> None:
         with self._running() as (harness, collected):

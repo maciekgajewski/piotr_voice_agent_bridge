@@ -96,6 +96,7 @@ class FakeBackend:
         self.submitted = self.server.received
         self.pending_limit = pending_limit
         self._pending: list[str] = []
+        self._in_transit: set[str] = set()
         self._inflight = 0
         self._closed = False
         self._lock = threading.RLock()
@@ -108,9 +109,12 @@ class FakeBackend:
             if self._closed:
                 raise BackendError("backend is closed")
             self._workers = [worker for worker in self._workers if worker.is_alive()]
-            if len(self._pending) >= self.pending_limit or self._inflight >= self.pending_limit:
+            if (
+                len(self._pending) + len(self._in_transit) >= self.pending_limit
+                or self._inflight >= self.pending_limit
+            ):
                 raise BackendRefused("fake backend pending reply queue is full")
-            self._pending.append(utterance.utterance_id)
+            self._in_transit.add(utterance.utterance_id)
             self._inflight += 1
             # Register and start under the lock so close() cannot miss the worker.
             worker = threading.Thread(
@@ -125,11 +129,19 @@ class FakeBackend:
     def _accept(self, utterance: Utterance) -> None:
         try:
             result = self.server.accept(utterance)
+            with self._lock:
+                self._in_transit.discard(utterance.utterance_id)
+                if self._closed or self._close_returned:
+                    return
+                if result == "opened":
+                    self._pending.append(utterance.utterance_id)
+                    record = True
+                else:
+                    record = False
+            if record:
+                self.server.record_received(utterance)
+                return
             if result == "timeout":
-                with self._lock:
-                    if self._closed or utterance.utterance_id not in self._pending:
-                        return
-                    self._pending.remove(utterance.utterance_id)
                 self._invoke(self._on_failure, utterance.utterance_id, "timeout")
         finally:
             with self._lock:
@@ -177,14 +189,21 @@ class FakeBackend:
             self._invoke(self._on_reply, utterance_id, self._reply_text)
 
     def close(self) -> None:
+        me = threading.current_thread()
         with self._lock:
             self._closed = True
             self._close_returned = True
             self._pending.clear()
+            self._in_transit.clear()
             workers, self._workers = self._workers, []
         self.server.gate.shutdown()
-        for worker in workers:
-            worker.join(timeout=1.0)
+        # A timeout or reply callback may call close() on a worker thread;
+        # joining that thread (or holding the lock while joining others)
+        # would deadlock or raise RuntimeError.
+        if me not in workers:
+            for worker in workers:
+                if worker is not me:
+                    worker.join(timeout=1.0)
         self.server.raise_worker_errors()
 
 

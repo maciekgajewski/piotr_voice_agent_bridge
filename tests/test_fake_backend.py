@@ -1,4 +1,5 @@
 import threading
+import time
 
 from contract_suite import (
     DEFAULT_REPLY_TEXT,
@@ -42,6 +43,7 @@ def test_build_backend_selects_fake() -> None:
     backend = build_backend(AppConfig(backend="fake"), on_reply, on_failure)
     assert isinstance(backend, FakeBackend)
     backend.submit(sample_utterance())
+    backend.server.wait_received(1)
     backend.emit_replies()
     assert collected.replies == [("utt-1", "Tak.")]
 
@@ -78,6 +80,7 @@ def test_emit_replies_respects_after_s() -> None:
     on_reply, on_failure, collected = collect_events()
     backend = FakeBackend(on_reply, on_failure, reply_text=DEFAULT_REPLY_TEXT)
     backend.submit(sample_utterance())
+    backend.server.wait_received(1)
     backend.emit_replies(after_s=91)
     assert backend.server.clock.now == 91
     assert collected.replies == [("utt-1", DEFAULT_REPLY_TEXT)]
@@ -127,6 +130,7 @@ def test_emit_replies_stops_if_a_callback_closes() -> None:
     holder["backend"] = backend
     backend.submit(sample_utterance("utt-1"))
     backend.submit(sample_utterance("utt-2"))
+    backend.server.wait_received(2)
     backend.emit_replies()
     assert delivered == ["utt-1"]
 
@@ -160,9 +164,10 @@ def test_close_does_not_invoke_callback_after_return() -> None:
         started.set()
         release.wait(timeout=2)
 
-    backend = FakeBackend(on_reply, on_failure, server=FakeServer(gate_open=False), reply_text="x")
+    backend = FakeBackend(on_reply, on_failure, reply_text="x")
     backend._before_callback = pause
     backend.submit(sample_utterance("utt-1"))
+    backend.server.wait_received(1)
     thread = threading.Thread(target=lambda: backend.emit_reply("utt-1", "x"), daemon=True)
     thread.start()
     assert started.wait(timeout=1)
@@ -185,3 +190,27 @@ def test_gate_timeout_emits_timeout_failure() -> None:
     assert collected.failures == [("utt-1", "timeout")]
     assert collected.replies == []
     backend.close()
+
+
+def test_timeout_callback_can_close() -> None:
+    seen: list[tuple[str, FailureKind]] = []
+    holder: dict[str, FakeBackend] = {}
+
+    def on_reply(utterance_id: str, text: str) -> None:
+        del utterance_id, text
+
+    def on_failure(utterance_id: str, kind: FailureKind) -> None:
+        holder["backend"].close()
+        seen.append((utterance_id, kind))
+
+    backend = FakeBackend(
+        on_reply,
+        on_failure,
+        server=FakeServer(gate_open=False, gate_timeout_s=0.2),
+    )
+    holder["backend"] = backend
+    backend.submit(sample_utterance("utt-1"))
+    deadline = time.monotonic() + 1.0
+    while not seen and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert seen == [("utt-1", "timeout")]

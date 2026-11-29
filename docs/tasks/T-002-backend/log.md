@@ -118,3 +118,11 @@
   - P3: the close-abandons test uses two in-flight IDs, one for a reply
     and one for a failure.
 
+- Codex review (seventh pass):
+  - P2: `close()` skips joining the current thread so a timeout callback
+    can close the backend without a RuntimeError.
+  - P2: IDs become eligible for `emit_replies` only after the transport
+    has accepted them; a gate timeout still reports `on_failure`.
+  - P3: the payload test compares the full utterance, including distinct
+    area and satellite values and `follow_up=True`.
+

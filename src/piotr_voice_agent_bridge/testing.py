@@ -98,14 +98,14 @@ class FakeServer:
     def accept(self, utterance: Utterance) -> Literal["opened", "shutdown", "timeout"]:
         """Hold the request until the gate opens, then record the payload."""
         try:
-            result = self.gate.wait()
-            if result == "opened":
-                with self._lock:
-                    self.received.append(utterance)
-            return result
+            return self.gate.wait()
         except BaseException as exc:
             self.record_worker_error(exc)
             return "shutdown"
+
+    def record_received(self, utterance: Utterance) -> None:
+        with self._lock:
+            self.received.append(utterance)
 
     def record_worker_error(self, exc: BaseException) -> None:
         with self._lock:
