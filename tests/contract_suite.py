@@ -1,115 +1,202 @@
-"""Reusable backend contract tests.
+"""Reusable Backend contract tests.
 
-Subclass ``BackendContractSuite`` and implement the builders. The subclass is
-collected by pytest; this base class is not.
+Later adapters (T-005, T-006) subclass ``BackendContractSuite`` and implement
+``make_harness``. The suite is not collected by pytest on its own.
 """
 
 from collections.abc import Callable
+from dataclasses import dataclass
 
 from piotr_voice_agent_bridge.backend import (
     Backend,
+    BackendError,
     BackendRefused,
-    BackendTimeout,
-    BackendUnreachable,
+    FailureCallback,
+    FailureKind,
+    FakeBackend,
+    FakeServer,
     ReplyCallback,
 )
 from piotr_voice_agent_bridge.utterance import HistoryTurn, Utterance
 
+FALLBACK_S = 90.0
+DEFAULT_REPLY_TEXT = "Tak, słyszę."
 
-def collect_replies(replies: list[tuple[str, str]]) -> ReplyCallback:
+
+@dataclass
+class Collected:
+    replies: list[tuple[str, str]]
+    failures: list[tuple[str, FailureKind]]
+
+
+@dataclass
+class BackendHarness:
+    backend: Backend
+    server: FakeServer
+    emit_reply: Callable[..., None]
+    emit_failure: Callable[..., None]
+
+
+def collect_events() -> tuple[ReplyCallback, FailureCallback, Collected]:
+    collected = Collected(replies=[], failures=[])
+
     def on_reply(utterance_id: str, text: str) -> None:
-        replies.append((utterance_id, text))
+        collected.replies.append((utterance_id, text))
 
-    return on_reply
+    def on_failure(utterance_id: str, kind: FailureKind) -> None:
+        collected.failures.append((utterance_id, kind))
+
+    return on_reply, on_failure, collected
 
 
-def sample_utterance() -> Utterance:
+def sample_utterance(
+    utterance_id: str = "utt-1",
+    *,
+    text: str = "Cześć.",
+    speaker: str | None = "Piotr",
+    history: tuple[HistoryTurn, ...] | None = None,
+) -> Utterance:
+    if history is None:
+        history = (HistoryTurn(role="user", text="Poprzednia tura."),)
     return Utterance(
-        utterance_id="utt-1",
-        satellite="voice-pe-test",
-        area="study",
-        text="ile jest dwa plus dwa?",
-        speaker="guest",
+        utterance_id=utterance_id,
+        satellite="kitchen",
+        area="kitchen",
+        text=text,
+        speaker=speaker,
         follow_up=False,
-        history=(
-            HistoryTurn(role="user", text="cześć"),
-            HistoryTurn(role="assistant", text="Cześć."),
-        ),
+        history=history,
+    )
+
+
+def make_fake_harness(
+    on_reply: ReplyCallback,
+    on_failure: FailureCallback,
+    reply_text: str,
+) -> BackendHarness:
+    backend = FakeBackend(on_reply, on_failure, reply_text=reply_text)
+    return BackendHarness(
+        backend=backend,
+        server=backend.server,
+        emit_reply=backend.emit_reply,
+        emit_failure=backend.emit_failure,
     )
 
 
 class BackendContractSuite:
+    """Reusable contract tests. Subclass, set ``__test__ = True``, implement
+    ``make_harness``.
+    """
+
     __test__ = False
+    reply_text = DEFAULT_REPLY_TEXT
 
-    def make_ok(self, on_reply: ReplyCallback) -> tuple[Backend, Callable[..., None]]:
-        """Return a working backend and a thunk that delivers pending replies.
-
-        The thunk accepts ``after_s`` so a late reply can be delivered after
-        the core's 90 s fallback without sleeping.
-        """
+    def make_harness(
+        self,
+        on_reply: ReplyCallback,
+        on_failure: FailureCallback,
+        reply_text: str,
+    ) -> BackendHarness:
         raise NotImplementedError
 
-    def make_refusing(self) -> Backend:
-        raise NotImplementedError
-
-    def make_unreachable(self) -> Backend:
-        raise NotImplementedError
-
-    def make_timeout(self) -> Backend:
-        raise NotImplementedError
+    def _harness(self) -> tuple[BackendHarness, Collected]:
+        on_reply, on_failure, collected = collect_events()
+        return self.make_harness(on_reply, on_failure, self.reply_text), collected
 
     def test_submit_returns_before_reply(self) -> None:
-        replies: list[tuple[str, str]] = []
-        backend, emit = self.make_ok(collect_replies(replies))
-        utterance = sample_utterance()
-        backend.submit(utterance)
-        assert replies == []
-        emit()
-        assert replies == [(utterance.utterance_id, "Tak.")]
+        harness, collected = self._harness()
+        harness.backend.submit(sample_utterance())
+        assert collected.replies == []
+        assert collected.failures == []
+        assert not harness.server.gate.is_open
 
-    def test_async_reply_matches_submitted_id(self) -> None:
-        replies: list[tuple[str, str]] = []
-        backend, emit = self.make_ok(collect_replies(replies))
-        utterance = sample_utterance()
-        backend.submit(utterance)
-        emit()
-        assert len(replies) == 1
-        assert replies[0][0] == utterance.utterance_id
-        assert replies[0][1]
+    def test_submit_returns_before_gate_opens(self) -> None:
+        harness, collected = self._harness()
+        harness.backend.submit(sample_utterance())
+        assert not harness.server.gate.is_open
+        assert collected.replies == []
+        harness.server.gate.open()
+        harness.emit_reply("utt-1", self.reply_text)
+        assert collected.replies == [("utt-1", self.reply_text)]
 
-    def test_late_reply_is_still_delivered(self) -> None:
-        """A reply after the core's fallback window is still handed to the callback.
+    def test_reply_matches_utterance_id(self) -> None:
+        harness, collected = self._harness()
+        harness.backend.submit(sample_utterance("utt-1"))
+        harness.emit_reply("utt-1", self.reply_text)
+        assert collected.replies == [("utt-1", self.reply_text)]
 
-        The core (T-003) logs and drops a late reply; the backend must not swallow it.
-        """
-        replies: list[tuple[str, str]] = []
-        backend, emit = self.make_ok(collect_replies(replies))
-        utterance = sample_utterance()
-        backend.submit(utterance)
-        assert replies == []
-        emit(after_s=90)
-        assert replies == [(utterance.utterance_id, "Tak.")]
+    def test_out_of_order_replies_keep_their_ids(self) -> None:
+        harness, collected = self._harness()
+        harness.backend.submit(sample_utterance("utt-1", text="Pierwsza."))
+        harness.backend.submit(sample_utterance("utt-2", text="Druga."))
+        harness.emit_reply("utt-2", "Druga odpowiedź.")
+        harness.emit_reply("utt-1", self.reply_text)
+        assert collected.replies == [("utt-2", "Druga odpowiedź."), ("utt-1", self.reply_text)]
 
-    def test_refusing_backend_raises(self) -> None:
-        backend = self.make_refusing()
+    def test_late_reply_is_still_delivered_past_fallback(self) -> None:
+        harness, collected = self._harness()
+        harness.backend.submit(sample_utterance())
+        harness.emit_reply("utt-1", self.reply_text, after_s=FALLBACK_S + 0.1)
+        assert harness.server.clock.now > FALLBACK_S
+        assert collected.replies == [("utt-1", self.reply_text)]
+
+    def test_history_and_speaker_reach_the_transport(self) -> None:
+        harness, _collected = self._harness()
+        history = (
+            HistoryTurn(role="user", text="Jak jest na dworze?"),
+            HistoryTurn(role="assistant", text="Pada."),
+        )
+        utterance = sample_utterance(speaker="Anna", history=history)
+        harness.backend.submit(utterance)
+        assert len(harness.server.received) == 1
+        received = harness.server.received[0]
+        assert received.speaker == "Anna"
+        assert received.history == history
+        assert received.utterance_id == "utt-1"
+        assert received.text == "Cześć."
+
+    def test_async_failure_after_submit(self) -> None:
+        harness, collected = self._harness()
+        for kind in ("refused", "unreachable", "timeout"):
+            utterance_id = f"fail-{kind}"
+            before = list(collected.failures)
+            harness.backend.submit(sample_utterance(utterance_id))
+            assert collected.failures == before
+            harness.emit_failure(utterance_id, kind)
+            assert collected.failures == before + [(utterance_id, kind)]
+            assert collected.replies == []
+
+    def test_close_abandons_pending(self) -> None:
+        harness, collected = self._harness()
+        harness.backend.submit(sample_utterance())
+        harness.backend.close()
+        harness.emit_reply("utt-1", self.reply_text)
+        harness.emit_failure("utt-1", "timeout")
+        assert collected.replies == []
+        assert collected.failures == []
+
+    def test_submit_after_close_raises(self) -> None:
+        harness, _collected = self._harness()
+        harness.backend.close()
         try:
-            backend.submit(sample_utterance())
+            harness.backend.submit(sample_utterance())
+        except BackendError:
+            pass
+        else:
+            raise AssertionError("submit after close must raise BackendError")
+
+    def test_full_queue_is_a_sync_refuse(self) -> None:
+        harness, collected = self._harness()
+        limit = getattr(harness.backend, "pending_limit", None)
+        if limit is None:
+            return
+        for index in range(limit):
+            harness.backend.submit(sample_utterance(f"utt-{index}"))
+        try:
+            harness.backend.submit(sample_utterance("overflow"))
         except BackendRefused:
-            return
-        raise AssertionError("expected BackendRefused")
-
-    def test_unreachable_backend_raises(self) -> None:
-        backend = self.make_unreachable()
-        try:
-            backend.submit(sample_utterance())
-        except BackendUnreachable:
-            return
-        raise AssertionError("expected BackendUnreachable")
-
-    def test_timeout_backend_raises(self) -> None:
-        backend = self.make_timeout()
-        try:
-            backend.submit(sample_utterance())
-        except BackendTimeout:
-            return
-        raise AssertionError("expected BackendTimeout")
+            pass
+        else:
+            raise AssertionError("a full queue must raise BackendRefused from submit")
+        assert collected.replies == []
+        assert collected.failures == []

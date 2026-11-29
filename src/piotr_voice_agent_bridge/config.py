@@ -3,23 +3,27 @@
 Production loads from the host config directory named in AGENTS.md. Callers
 must pass that directory explicitly. Tests pass a temporary directory and
 must never point this loader at the production directory.
+
+``*.env`` files may contain whole-line comments starting with ``#``. Inline
+comments (a ``#`` in a value) are rejected so a secret is never silently
+truncated or extended.
 """
 
 from __future__ import annotations
 
+import os
 import stat
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
-from urllib.parse import urlparse
+from urllib.parse import ParseResult, urlparse
 
 CONFIG_FILENAME = "config.toml"
 BackendName = Literal["fake", "grok_webhook", "openclaw"]
-_BACKENDS: frozenset[str] = frozenset(("fake", "grok_webhook", "openclaw"))
 _SECRET_KEYS = frozenset(("GROK_WEBHOOK_KEY", "OPENCLAW_TOKEN"))
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
 
 PRODUCTION_CONFIG_DIRNAME = Path(".config") / "piotr_voice_agent_bridge"
 
@@ -91,11 +95,16 @@ def load_config(directory: Path) -> AppConfig:
     """Load config.toml and *.env from ``directory`` only.
 
     Does not search the process working directory or any other path.
-    ``*.env`` files must not be group- or world-accessible.
+    The directory must not be group- or world-writable. ``*.env`` files are
+    opened with ``O_NOFOLLOW`` and must be regular files, owned by the
+    current user, and mode 0600.
     """
     directory = directory.resolve()
     if not directory.is_dir():
         raise ConfigError(f"config directory does not exist: {directory}")
+    dir_mode = directory.stat().st_mode
+    if dir_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise ConfigError("config directory must not be group- or world-writable")
 
     config_path = directory / CONFIG_FILENAME
     if not config_path.is_file():
@@ -123,15 +132,10 @@ def load_config(directory: Path) -> AppConfig:
 def _load_secrets(directory: Path) -> dict[str, Secret]:
     secrets: dict[str, Secret] = {}
     env_files = sorted(
-        path for path in directory.iterdir() if path.is_file() and path.suffix == ".env"
+        path for path in directory.iterdir() if path.suffix == ".env" and not path.is_dir()
     )
     for path in env_files:
-        if path.is_symlink() or path.resolve().parent != directory:
-            raise ConfigError(f"{path.name} must be a regular file in the config directory")
-        mode = path.stat().st_mode
-        if mode & (stat.S_IRWXG | stat.S_IRWXO):
-            raise ConfigError(f"{path.name} must not be group- or world-accessible")
-        parsed = _parse_env_file(path)
+        parsed = _parse_env_file(path, _read_secret_file(path))
         for key, value in parsed.items():
             if key in secrets:
                 raise ConfigError(f"duplicate secret {key}")
@@ -139,9 +143,31 @@ def _load_secrets(directory: Path) -> dict[str, Secret]:
     return secrets
 
 
-def _parse_env_file(path: Path) -> dict[str, str]:
+def _read_secret_file(path: Path) -> str:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        raise ConfigError(f"{path.name} must be a regular file in the config directory") from None
+    closer = fd
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ConfigError(f"{path.name} must be a regular file in the config directory")
+        if info.st_uid != os.geteuid():
+            raise ConfigError(f"{path.name} must be owned by the current user")
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            raise ConfigError(f"{path.name} must be mode 0600")
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            closer = -1
+            return handle.read()
+    finally:
+        if closer >= 0:
+            os.close(closer)
+
+
+def _parse_env_file(path: Path, content: str) -> dict[str, str]:
     values: dict[str, str] = {}
-    for line_no, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+    for line_no, raw_line in enumerate(content.splitlines(), start=1):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -155,7 +181,11 @@ def _parse_env_file(path: Path) -> dict[str, str]:
             raise ConfigError(f"{path.name}:{line_no} has an invalid key")
         if key not in _SECRET_KEYS:
             continue
-        value = _unquote_env_value(raw_value.strip())
+        stripped = raw_value.strip()
+        quoted = len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in {"'", '"'}
+        if not quoted and "#" in stripped:
+            raise ConfigError(f"{path.name}:{line_no} has an inline comment")
+        value = _unquote_env_value(stripped)
         if key in values:
             raise ConfigError(f"{path.name}: duplicate key {key}")
         values[key] = value
@@ -174,13 +204,35 @@ def _require_secret(secrets: Mapping[str, Secret], key: str) -> Secret:
     return secrets[key]
 
 
+def _parse_url(url: str, *, what: str) -> tuple[ParseResult, str | None]:
+    if any(ch.isspace() or ord(ch) < 32 for ch in url):
+        raise ConfigError(f"{what} contains whitespace or control characters")
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        raise ConfigError(f"{what} is not a valid URL") from None
+    try:
+        _ = parsed.port
+    except ValueError:
+        raise ConfigError(f"{what} has a non-numeric port") from None
+    if parsed.username is not None or parsed.password is not None:
+        raise ConfigError(f"{what} must not include userinfo")
+    try:
+        hostname = parsed.hostname
+    except ValueError:
+        raise ConfigError(f"{what} is not a valid URL") from None
+    return parsed, hostname
+
+
 def _parse_grok(section: object, secrets: Mapping[str, Secret]) -> GrokWebhookSettings:
     if not isinstance(section, dict):
         raise ConfigError("grok_webhook settings are required")
     url = section.get("webhook_url")
     if not isinstance(url, str) or not url:
         raise ConfigError("grok_webhook.webhook_url is required")
-    _validate_webhook_url(url)
+    parsed, hostname = _parse_url(url, what="grok_webhook.webhook_url")
+    if parsed.scheme != "https" or not hostname:
+        raise ConfigError("grok_webhook.webhook_url must be https")
     return GrokWebhookSettings(
         webhook_url=url,
         api_key=_require_secret(secrets, "GROK_WEBHOOK_KEY"),
@@ -197,23 +249,12 @@ def _parse_openclaw(section: object, secrets: Mapping[str, Secret]) -> OpenclawS
         raise ConfigError("openclaw.base_url must be a non-empty string")
     if not isinstance(model, str) or not model:
         raise ConfigError("openclaw.model must be a non-empty string")
-    _validate_loopback_url(base_url)
+    parsed, hostname = _parse_url(base_url, what="openclaw.base_url")
+    if parsed.scheme not in {"http", "https"} or hostname not in _LOOPBACK_HOSTS:
+        raise ConfigError("openclaw.base_url must be a loopback http(s) URL")
     return OpenclawSettings(
         base_url=base_url,
         model=model,
         timeout_seconds=85.0,
         api_key=_require_secret(secrets, "OPENCLAW_TOKEN"),
     )
-
-
-def _validate_webhook_url(url: str) -> None:
-    parsed = urlparse(url)
-    if parsed.scheme == "https" and parsed.hostname:
-        return
-    raise ConfigError("grok_webhook.webhook_url must be https")
-
-
-def _validate_loopback_url(url: str) -> None:
-    parsed = urlparse(url)
-    if parsed.scheme not in {"http", "https"} or parsed.hostname not in _LOOPBACK_HOSTS:
-        raise ConfigError("openclaw.base_url must be a loopback http(s) URL")

@@ -23,4 +23,5 @@ agent, and store the credential). They are not tasks in this repo.
 
 ## Carry-forwards
 
-None yet.
+- T-006: the openclaw HTTP client must ignore proxy environment variables and
+  must not follow redirects.

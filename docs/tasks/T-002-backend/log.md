@@ -23,3 +23,22 @@
     that dropped replies at the fallback deadline would fail.
   - P3: FakeBackend's pending reply queue is bounded and further submits are
     refused rather than growing without limit.
+
+- PR #2 review (CHANGES REQUESTED): async `on_failure(utterance_id, kind)`
+  for refused, unreachable and timeout after `submit` returns; threading and
+  `close()` contract documented on the Backend interface (the core marshals
+  callbacks, for example with `call_soon_threadsafe`; a full handoff is
+  dropped and logged; `close` abandons pending work and must not invoke
+  callbacks after it returns). Contract suite now covers two in-flight
+  utterances with out-of-order replies, a gated transport that asserts
+  `submit` returns before the gate opens, a late reply after an injected
+  clock is advanced past 90 s, a fake-server hook for history and speaker,
+  and a caller-supplied expected reply text. Negative tests record that
+  the four cheating adapters now fail the suite. Config nits folded in
+  (`O_NOFOLLOW` + `fstat` 0600, config dir not group/world-writable, URL
+  hardening, openclaw limited to `127.0.0.1` and `::1`, inline `#` in
+  `.env` rejected, `conftest.py` instead of `pythonpath`).
+- Correction: the earlier late-reply contract (emit with `after_s=90` while
+  `FakeBackend.emit_replies` discarded `after_s`) would not have caught a
+  backend that dropped replies at the fallback deadline. The suite now
+  injects a clock, advances it past 90 s, and then releases the reply.

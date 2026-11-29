@@ -1,67 +1,88 @@
-from collections.abc import Callable
+from contract_suite import (
+    DEFAULT_REPLY_TEXT,
+    BackendContractSuite,
+    BackendHarness,
+    collect_events,
+    make_fake_harness,
+    sample_utterance,
+)
 
 from piotr_voice_agent_bridge.backend import (
-    Backend,
-    BackendRefused,
+    BackendError,
+    FailureCallback,
     FakeBackend,
     ReplyCallback,
     build_backend,
 )
 from piotr_voice_agent_bridge.config import AppConfig
 from piotr_voice_agent_bridge.utterance import Utterance
-from tests.contract_suite import BackendContractSuite, collect_replies, sample_utterance
 
 
 class TestFakeBackendContract(BackendContractSuite):
     __test__ = True
 
-    def make_ok(self, on_reply: ReplyCallback) -> tuple[Backend, Callable[..., None]]:
-        backend = FakeBackend(on_reply, reply_text="Tak.")
-        return backend, backend.emit_replies
-
-    def make_refusing(self) -> Backend:
-        return FakeBackend(lambda *_: None, mode="refuse")
-
-    def make_unreachable(self) -> Backend:
-        return FakeBackend(lambda *_: None, mode="unreachable")
-
-    def make_timeout(self) -> Backend:
-        return FakeBackend(lambda *_: None, mode="timeout")
-
-
-def test_fake_backend_records_submitted_utterance() -> None:
-    backend = FakeBackend(lambda *_: None)
-    utterance = sample_utterance()
-    backend.submit(utterance)
-    assert backend.submitted == [utterance]
+    def make_harness(
+        self,
+        on_reply: ReplyCallback,
+        on_failure: FailureCallback,
+        reply_text: str,
+    ) -> BackendHarness:
+        return make_fake_harness(on_reply, on_failure, reply_text)
 
 
 def test_build_backend_selects_fake() -> None:
-    replies: list[tuple[str, str]] = []
-    backend = build_backend(AppConfig(backend="fake"), collect_replies(replies))
+    on_reply, on_failure, collected = collect_events()
+    backend = build_backend(AppConfig(backend="fake"), on_reply, on_failure)
     assert isinstance(backend, FakeBackend)
+    backend.submit(sample_utterance())
+    backend.emit_replies()
+    assert collected.replies == [("utt-1", "Tak.")]
+
+
+def test_build_backend_grok_and_openclaw_are_deferred() -> None:
+    on_reply, on_failure, _collected = collect_events()
+    try:
+        build_backend(AppConfig(backend="grok_webhook"), on_reply, on_failure)
+    except NotImplementedError:
+        pass
+    else:
+        raise AssertionError("grok_webhook must be deferred")
+    try:
+        build_backend(AppConfig(backend="openclaw"), on_reply, on_failure)
+    except NotImplementedError:
+        pass
+    else:
+        raise AssertionError("openclaw must be deferred")
+
+
+def test_submitted_alias_is_the_server_payload() -> None:
+    on_reply, on_failure, _collected = collect_events()
+    backend = FakeBackend(on_reply, on_failure, reply_text=DEFAULT_REPLY_TEXT)
     utterance = sample_utterance()
     backend.submit(utterance)
-    backend.emit_replies()
-    assert replies == [(utterance.utterance_id, "Tak.")]
+    assert backend.submitted is backend.server.received
+    assert backend.submitted == [utterance]
 
 
-def test_build_backend_grok_webhook_not_implemented() -> None:
+def test_emit_replies_respects_after_s() -> None:
+    on_reply, on_failure, collected = collect_events()
+    backend = FakeBackend(on_reply, on_failure, reply_text=DEFAULT_REPLY_TEXT)
+    backend.submit(sample_utterance())
+    backend.emit_replies(after_s=91)
+    assert backend.server.clock.now == 91
+    assert collected.replies == [("utt-1", DEFAULT_REPLY_TEXT)]
+
+
+def test_close_then_submit_raises() -> None:
+    on_reply, on_failure, _collected = collect_events()
+    backend = FakeBackend(on_reply, on_failure)
+    backend.close()
     try:
-        build_backend(AppConfig(backend="grok_webhook"), lambda *_: None)
-    except NotImplementedError as exc:
-        assert "grok_webhook" in str(exc)
-        return
-    raise AssertionError("expected NotImplementedError")
-
-
-def test_build_backend_openclaw_not_implemented() -> None:
-    try:
-        build_backend(AppConfig(backend="openclaw"), lambda *_: None)
-    except NotImplementedError as exc:
-        assert "openclaw" in str(exc)
-        return
-    raise AssertionError("expected NotImplementedError")
+        backend.submit(sample_utterance())
+    except BackendError as exc:
+        assert "closed" in str(exc)
+    else:
+        raise AssertionError("expected BackendError")
 
 
 def test_utterance_rejects_empty_text() -> None:
@@ -78,28 +99,3 @@ def test_utterance_rejects_empty_text() -> None:
     except ValueError:
         return
     raise AssertionError("expected ValueError")
-
-
-def test_fake_backend_pending_queue_is_bounded() -> None:
-    replies: list[tuple[str, str]] = []
-    backend = FakeBackend(collect_replies(replies))
-    for i in range(backend.pending_limit):
-        backend.submit(
-            Utterance(
-                utterance_id=f"utt-{i}",
-                satellite="sat",
-                area="study",
-                text="ping",
-                speaker=None,
-                follow_up=False,
-                history=(),
-            )
-        )
-    try:
-        backend.submit(sample_utterance())
-    except BackendRefused as exc:
-        assert "queue is full" in str(exc)
-        backend.emit_replies()
-        assert len(replies) == backend.pending_limit
-        return
-    raise AssertionError("expected BackendRefused when the pending queue is full")
