@@ -206,3 +206,9 @@
   - P3: transport-failure ids are added to `_flushing_ids` until the
     callback finishes.
 
+- Documented the approved `openclaw.base_url` rule in `docs/design.md`:
+  the default is `http://127.0.0.1:18789/v1/chat/completions`; a loopback
+  `127.0.0.1` or `::1` override is allowed; model and the 85 s timeout
+  stay fixed. Further timeout/deadline hardening of FakeBackend is out of
+  T-002 scope and will be deferred if a later review still asks for it.
+

@@ -274,6 +274,8 @@ def _parse_openclaw(section: object, secrets: Mapping[str, Secret]) -> OpenclawS
         raise ConfigError("openclaw.timeout_seconds is fixed at 85")
     if "model" in raw:
         raise ConfigError("openclaw.model is fixed at openclaw/voice")
+    # Loopback-only override (approved): default production endpoint, but
+    # tests may point at another 127.0.0.1 / ::1 URL. Model and timeout stay fixed.
     base_url = raw.get("base_url", "http://127.0.0.1:18789")
     if not isinstance(base_url, str) or not base_url:
         raise ConfigError("openclaw.base_url must be a non-empty string")

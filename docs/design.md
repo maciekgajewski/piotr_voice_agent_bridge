@@ -121,12 +121,16 @@ Public docs (docs.openclaw.ai, read 29 Nov 2026):
 
 ### Design
 
-1. `submit` makes one non-streaming
-   `POST http://127.0.0.1:18789/v1/chat/completions` with
+1. `submit` makes one non-streaming chat-completions POST with
    `model: "openclaw/voice"` and the messages: a short system prompt, then the
-   history, then the latest text.
-2. The client timeout is 85 s. On 200, `choices[0].message.content` goes to
-   `reply()`.
+   history, then the latest text. The default URL is
+   `http://127.0.0.1:18789/v1/chat/completions`. `openclaw.base_url` may be set
+   to another loopback `http` or `https` URL whose host is `127.0.0.1` or
+   `::1` (port and path may differ), so tests can inject a transport. Hosts
+   outside loopback are rejected.
+2. The client timeout is fixed at 85 s and starts when `submit` begins, so
+   time spent connecting counts toward the deadline. On 200,
+   `choices[0].message.content` goes to `reply()`.
 3. It stays stateless; the bridge history gives continuity, the same as
    Backend 1.
 4. It uses loopback only. No new port, no firewall change.
