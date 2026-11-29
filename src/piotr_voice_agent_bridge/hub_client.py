@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 from urllib.parse import urlparse
 
-from websockets.asyncio.client import connect
+from websockets.asyncio.client import connect as ws_connect
 from websockets.exceptions import ConnectionClosed
 
 from piotr_voice_agent_bridge.config import ConfigError
@@ -59,25 +59,32 @@ class HubClient:
         self._closed = False
 
     async def connect(self) -> None:
-        self._connection = await asyncio.wait_for(connect(self.url), timeout=CONNECT_TIMEOUT_S)
+        self._connection = await asyncio.wait_for(
+            _LoopbackConnect(self.url, proxy=None, open_timeout=CONNECT_TIMEOUT_S),
+            timeout=CONNECT_TIMEOUT_S,
+        )
         self._reader_done = asyncio.Event()
         self._reader = asyncio.create_task(self._read_forever(), name="hub-reader")
 
     async def close(self) -> None:
         self._closed = True
         self._reader_done.set()
-        if self._reader is not None:
-            self._reader.cancel()
-            try:
-                await self._reader
-            except (asyncio.CancelledError, ConnectionClosed):
-                pass
-            self._reader = None
-        await self._close_connection()
-        for fut in self._replies.values():
-            if not fut.done():
-                fut.cancel()
-        self._replies.clear()
+        try:
+            if self._reader is not None:
+                self._reader.cancel()
+                try:
+                    await self._reader
+                except (asyncio.CancelledError, ConnectionClosed):
+                    pass
+                except Exception:
+                    logger.debug("hub reader ended with error", exc_info=True)
+                self._reader = None
+        finally:
+            await self._close_connection()
+            for fut in self._replies.values():
+                if not fut.done():
+                    fut.cancel()
+            self._replies.clear()
 
     async def events(self) -> AsyncIterator[dict[str, Any]]:
         while not self._closed:
@@ -179,6 +186,9 @@ class HubClient:
                     logger.warning("ignoring non-object hub message")
                     continue
                 typ = message.get("type")
+                if not isinstance(typ, str):
+                    logger.warning("ignoring hub message with invalid type")
+                    continue
                 if typ in {"ack", "error"}:
                     reply_to = message.get("reply_to")
                     fut = self._replies.get(reply_to) if isinstance(reply_to, str) else None
@@ -199,3 +209,23 @@ class HubClient:
                 self._events.put_nowait({"type": "_disconnected"})
             except asyncio.QueueFull:
                 pass
+
+
+def _is_loopback_hub_target(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+        hostname = parsed.hostname
+    except ValueError:
+        return False
+    # Handshake redirects may use http/https in Location; treat them as ws/wss.
+    return parsed.scheme in {"ws", "wss", "http", "https"} and hostname in _LOOPBACK_HOSTS
+
+
+class _LoopbackConnect(ws_connect):
+    """Connect without a proxy and refuse redirects that leave loopback."""
+
+    def process_redirect(self, exc: Exception) -> Exception | str:
+        result = super().process_redirect(exc)
+        if isinstance(result, str) and not _is_loopback_hub_target(result):
+            return ConfigError("hub redirect is not a loopback URL")
+        return result

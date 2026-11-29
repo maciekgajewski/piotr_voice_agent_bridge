@@ -34,12 +34,12 @@ agent, and store the credential). They are not tasks in this repo.
   separately. The same applies to a synchronous ``BackendError`` fallback
   on the hub event consumer, which can delay ``release`` for other
   satellites.
+- Later: the production ``speak`` path records thread ids in an unbounded
+  list used only by a test; observe the thread in the test instead. The
+  CLI should send logs to stdout to match the logging contract.
 - T-006: the openclaw HTTP client must ignore proxy environment variables and
   must not follow redirects. The fixed 85 s client timeout starts when
   ``submit`` begins, so connection time counts toward the deadline; use one
   deadline from submit through the response. FakeBackend currently arms
   ``request_timeout_s`` after transport acceptance — do not grow that timer
-  further in T-002. The hub WebSocket client has the same proxy and
-  redirect exposure: disable proxy discovery and reject off-loopback
-  handshake redirects so the loopback-only URL contract holds for the
-  actual connection.
+  further in T-002.

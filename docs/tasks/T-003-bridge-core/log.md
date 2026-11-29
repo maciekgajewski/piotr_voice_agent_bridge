@@ -41,3 +41,12 @@
   Deferred: dispatch playback off the handoff drain / event consumer, and
   hub-client proxy plus off-loopback redirect rejection (see the
   carry-forward list).
+
+- Codex review session ``01a22857-3b1b-79d0-bdf6-2e08565ced33`` (round 2,
+  last). Fixed the P1: connect with ``proxy=None`` and reject
+  off-loopback handshake redirects. Fixed small in-scope P2s: close a
+  handshake that finishes after shutdown; ignore a non-string event
+  ``type`` without killing the reader, and always close the socket if
+  the reader fails; recheck the busy-retry deadline after sleeping.
+  Deferred playback dispatch (already listed) and the two P3s (test
+  thread-id list, CLI logs to stdout). No third review round.

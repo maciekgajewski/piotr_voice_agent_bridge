@@ -136,6 +136,9 @@ class FakeHub:
                     f"hub received {len(found)} {typ!r} command(s), expected {count}"
                 ) from None
 
+    async def send_raw(self, message: dict[str, Any]) -> None:
+        await self._send(message)
+
     async def _send(self, message: dict[str, Any]) -> None:
         await self.wait_connected()
         assert self._connection is not None

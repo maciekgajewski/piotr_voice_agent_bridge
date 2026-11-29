@@ -223,11 +223,13 @@ class Bridge:
 
     async def _connect_and_serve(self) -> None:
         client = HubClient(self._hub_url)
-        await client.connect()
-        self._reconnect_backoff = RECONNECT_INITIAL_S
-        self._client = client
-        logger.info("connected to the hub")
         try:
+            await client.connect()
+            if self._closed:
+                return
+            self._reconnect_backoff = RECONNECT_INITIAL_S
+            self._client = client
+            logger.info("connected to the hub")
             async for event in client.events():
                 if self._closed:
                     return
@@ -375,6 +377,9 @@ class Bridge:
                     return False
                 await self._clock.sleep(min(BUSY_RETRY_S, remaining))
                 if self._closed:
+                    return False
+                if self._clock.now >= deadline:
+                    logger.warning("giving up speak to %s after busy retries", satellite)
                     return False
             first = False
             client = self._client
