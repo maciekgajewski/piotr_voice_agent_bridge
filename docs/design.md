@@ -26,6 +26,16 @@ The bridge talks to agents only through one small **Backend** interface:
 - **Async reply path:** the backend delivers `reply(utterance_id, text)` to the
   bridge core whenever the answer is ready, from a callback, an HTTP call or
   anything else.
+- **Async failure path:** failures found after `submit` returns (refused,
+  unreachable, or timeout) are delivered as `on_failure(utterance_id, kind)`
+  so the core can speak the immediate Polish fallback in §3.6. Conditions
+  known at submit time, such as a full queue, are raised from `submit`.
+- Callbacks may arrive from other threads. The core marshals them onto its
+  own thread or loop (for example `call_soon_threadsafe`). If that handoff
+  is full, the core drops the event and logs it; it must not block, and the
+  backend does not retry. `close()` stops accepting work and abandons
+  pending replies and failures. A callback already handed to the core may
+  still run; the core ignores callbacks after it has closed the backend.
 - The backend is **chosen in config**, for example `backend: grok_webhook` or
   `backend: openclaw`, each with its own settings section.
 - **The hub and the rest of the bridge stay backend-agnostic.** The core owns
@@ -61,9 +71,10 @@ What the core does:
    `busy`, it retries every 1 s for up to 20 s, then drops the reply and logs
    it.
 6. **Fallback, spoken in Polish:**
-   - backend refuses or is unreachable:
+   - backend refuses, is unreachable, or times out (`on_failure`):
      "Nie mogę teraz połączyć się z asystentem."
-   - no reply within **90 s:** "Przepraszam, nie dostałem odpowiedzi."
+   - no reply and no failure within **90 s:**
+     "Przepraszam, nie dostałem odpowiedzi."
    - a reply that arrives after the fallback is logged and dropped.
 7. **Guards:** at most 30 submits an hour, a timeout on every wait, bounded
    queues, logs to stdout, and no state on disk besides config. Secrets live in
@@ -110,12 +121,16 @@ Public docs (docs.openclaw.ai, read 29 Nov 2026):
 
 ### Design
 
-1. `submit` makes one non-streaming
-   `POST http://127.0.0.1:18789/v1/chat/completions` with
+1. `submit` makes one non-streaming chat-completions POST with
    `model: "openclaw/voice"` and the messages: a short system prompt, then the
-   history, then the latest text.
-2. The client timeout is 85 s. On 200, `choices[0].message.content` goes to
-   `reply()`.
+   history, then the latest text. The default URL is
+   `http://127.0.0.1:18789/v1/chat/completions`. `openclaw.base_url` may be set
+   to another loopback `http` or `https` URL whose host is `127.0.0.1` or
+   `::1` (port and path may differ), so tests can inject a transport. Hosts
+   outside loopback are rejected.
+2. The client timeout is fixed at 85 s and starts when `submit` begins, so
+   time spent connecting counts toward the deadline. On 200,
+   `choices[0].message.content` goes to `reply()`.
 3. It stays stateless; the bridge history gives continuity, the same as
    Backend 1.
 4. It uses loopback only. No new port, no firewall change.

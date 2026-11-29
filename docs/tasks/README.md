@@ -5,9 +5,9 @@ Priority is the table order. Status is `planned`, `in progress`, `blocked` or
 
 | Task | Scope | Status |
 |---|---|---|
-| [T-001](T-001-skeleton/) | Repo skeleton: AGENTS.md, `make check`, CI | in progress |
-| T-002 | Backend interface, config selection, FakeBackend, contract tests | planned |
-| T-003 | Bridge core against a fake hub and the FakeBackend | planned |
+| [T-001](T-001-skeleton/) | Repo skeleton: AGENTS.md, `make check`, CI | done |
+| [T-002](T-002-backend/) | Backend interface, config selection, FakeBackend, contract tests | in progress |
+| T-003 | Bridge core against a fake hub and the FakeBackend (see carry-forwards) | planned |
 | T-004 | Grok webhook backend and the `/reply` endpoint (fake HTTP) | planned |
 | T-005 | Grok dry-run gate (waits for M-1/M-2; stop if the median is over 45 s) | planned |
 | T-006 | openclaw adapter, tested only against a fake server and the FakeBackend contract suite | planned |
@@ -23,4 +23,14 @@ agent, and store the credential). They are not tasks in this repo.
 
 ## Carry-forwards
 
-None yet.
+- T-003: required tests:
+  - a callback from a worker thread is marshalled onto the loop;
+  - a full handoff drops the event and logs it without blocking;
+  - callbacks after close() are ignored;
+  - a reply that races with close is not spoken.
+- T-006: the openclaw HTTP client must ignore proxy environment variables and
+  must not follow redirects. The fixed 85 s client timeout starts when
+  ``submit`` begins, so connection time counts toward the deadline; use one
+  deadline from submit through the response. FakeBackend currently arms
+  ``request_timeout_s`` after transport acceptance — do not grow that timer
+  further in T-002.
