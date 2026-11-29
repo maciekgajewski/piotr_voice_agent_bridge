@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
 from typing import Literal
@@ -12,17 +13,49 @@ AcceptResult = Literal["opened", "shutdown", "timeout", "refused", "unreachable"
 ArmedError = Literal["refused", "unreachable", "timeout"]
 
 
+def _resolve_waiter(fut: asyncio.Future[None]) -> None:
+    if not fut.done():
+        fut.set_result(None)
+
+
 class TestClock:
     """Test-only clock that tests can advance without sleeping."""
 
+    __test__ = False
+
     def __init__(self, now: float = 0.0) -> None:
         self.now = now
+        self._waiters: list[tuple[float, asyncio.Future[None]]] = []
 
     def __call__(self) -> float:
         return self.now
 
     def advance(self, seconds: float) -> None:
         self.now += seconds
+        remaining: list[tuple[float, asyncio.Future[None]]] = []
+        for deadline, fut in self._waiters:
+            if fut.done():
+                continue
+            if self.now >= deadline:
+                fut.get_loop().call_soon_threadsafe(_resolve_waiter, fut)
+            else:
+                remaining.append((deadline, fut))
+        self._waiters = remaining
+
+    async def sleep(self, seconds: float) -> None:
+        if seconds <= 0:
+            return
+        deadline = self.now + seconds
+        fut = asyncio.get_running_loop().create_future()
+        self._waiters.append((deadline, fut))
+        if self.now >= deadline:
+            _resolve_waiter(fut)
+        try:
+            await fut
+        except asyncio.CancelledError:
+            if not fut.done():
+                fut.cancel()
+            raise
 
 
 class Gate:

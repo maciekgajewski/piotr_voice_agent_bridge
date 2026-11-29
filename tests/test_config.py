@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from piotr_voice_agent_bridge.config import (
+    DEFAULT_DEDUPE_WINDOW_S,
     ConfigError,
     Secret,
     load_config,
@@ -381,3 +382,59 @@ def test_env_fifo_is_rejected_without_blocking(tmp_path: Path) -> None:
             load_config(tmp_path)
     finally:
         signal.alarm(0)
+
+
+def test_hub_websocket_url_defaults(tmp_path: Path) -> None:
+    _write_dir(tmp_path, 'backend = "fake"\n', "")
+    config = load_config(tmp_path)
+    assert config.hub.websocket_url == "ws://127.0.0.1:8750/ws"
+
+
+def test_hub_websocket_url_custom_loopback_path_is_preserved(tmp_path: Path) -> None:
+    toml = """backend = "fake"
+
+[hub]
+websocket_url = "ws://127.0.0.1:9999/custom"
+"""
+    _write_dir(tmp_path, toml, "")
+    config = load_config(tmp_path)
+    assert config.hub.websocket_url == "ws://127.0.0.1:9999/custom"
+
+
+def test_hub_websocket_url_rejects_non_loopback(tmp_path: Path) -> None:
+    toml = """backend = "fake"
+
+[hub]
+websocket_url = "ws://10.0.0.1:8750/ws"
+"""
+    _write_dir(tmp_path, toml, "")
+    with pytest.raises(ConfigError, match="loopback"):
+        load_config(tmp_path)
+
+
+def test_dedupe_window_defaults(tmp_path: Path) -> None:
+    _write_dir(tmp_path, 'backend = "fake"\n', "")
+    config = load_config(tmp_path)
+    assert config.bridge.dedupe_window_s == DEFAULT_DEDUPE_WINDOW_S
+
+
+def test_dedupe_window_custom_value(tmp_path: Path) -> None:
+    toml = """backend = "fake"
+
+[bridge]
+dedupe_window_s = 1.5
+"""
+    _write_dir(tmp_path, toml, "")
+    config = load_config(tmp_path)
+    assert config.bridge.dedupe_window_s == 1.5
+
+
+def test_dedupe_window_rejects_non_positive(tmp_path: Path) -> None:
+    toml = """backend = "fake"
+
+[bridge]
+dedupe_window_s = 0
+"""
+    _write_dir(tmp_path, toml, "")
+    with pytest.raises(ConfigError, match="dedupe_window_s"):
+        load_config(tmp_path)

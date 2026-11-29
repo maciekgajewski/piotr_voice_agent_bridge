@@ -6,8 +6,8 @@ Priority is the table order. Status is `planned`, `in progress`, `blocked` or
 | Task | Scope | Status |
 |---|---|---|
 | [T-001](T-001-skeleton/) | Repo skeleton: AGENTS.md, `make check`, CI | done |
-| [T-002](T-002-backend/) | Backend interface, config selection, FakeBackend, contract tests | in progress |
-| T-003 | Bridge core against a fake hub and the FakeBackend (see carry-forwards) | planned |
+| [T-002](T-002-backend/) | Backend interface, config selection, FakeBackend, contract tests | done |
+| [T-003](T-003-bridge-core/) | Bridge core against a fake hub and the FakeBackend (see carry-forwards) | in progress |
 | T-004 | Grok webhook backend and the `/reply` endpoint (fake HTTP) | planned |
 | T-005 | Grok dry-run gate (waits for M-1/M-2; stop if the median is over 45 s) | planned |
 | T-006 | openclaw adapter, tested only against a fake server and the FakeBackend contract suite | planned |
@@ -28,6 +28,21 @@ agent, and store the credential). They are not tasks in this repo.
   - a full handoff drops the event and logs it without blocking;
   - callbacks after close() are ignored;
   - a reply that races with close is not spoken.
+- Later: a synchronous ``BackendError`` fallback still runs on the hub
+  event consumer, which can delay ``release`` for other satellites.
+  Dispatch that fallback separately. If the hub disconnects after a
+  ``speak`` send but before ``wait_reply()``, ``close()`` can drop a
+  already-resolved acknowledgement and ``wait_reply()`` then raises
+  ``RuntimeError``; keep the future with the caller across send and ack.
+- Later: the CLI should send logs to stdout to match the logging contract.
+  ``handoff_limit`` no longer caps concurrent handlers (the drain starts a
+  task per item and frees the queue slot immediately). Reply futures leak
+  if a hub send fails after the future is registered. The reconnect
+  backoff sleep can be left pending if ``run()`` is cancelled. The
+  two-satellite busy-playback test should confirm satellite B's playback
+  more tightly. A speak retry started just before the 20 s deadline still
+  gets the full send and acknowledgement timeouts; cap those waits at the
+  time remaining under the deadline.
 - T-006: the openclaw HTTP client must ignore proxy environment variables and
   must not follow redirects. The fixed 85 s client timeout starts when
   ``submit`` begins, so connection time counts toward the deadline; use one
