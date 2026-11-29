@@ -41,8 +41,12 @@ def sample_utterance() -> Utterance:
 class BackendContractSuite:
     __test__ = False
 
-    def make_ok(self, on_reply: ReplyCallback) -> tuple[Backend, Callable[[], None]]:
-        """Return a working backend and a thunk that delivers pending replies."""
+    def make_ok(self, on_reply: ReplyCallback) -> tuple[Backend, Callable[..., None]]:
+        """Return a working backend and a thunk that delivers pending replies.
+
+        The thunk accepts ``after_s`` so a late reply can be delivered after
+        the core's 90 s fallback without sleeping.
+        """
         raise NotImplementedError
 
     def make_refusing(self) -> Backend:
@@ -83,7 +87,7 @@ class BackendContractSuite:
         utterance = sample_utterance()
         backend.submit(utterance)
         assert replies == []
-        emit()
+        emit(after_s=90)
         assert replies == [(utterance.utterance_id, "Tak.")]
 
     def test_refusing_backend_raises(self) -> None:

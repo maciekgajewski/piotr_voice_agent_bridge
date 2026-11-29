@@ -12,3 +12,14 @@
   `text`; the design does not specify the turn shape.
 - FakeBackend holds pending replies until `emit_replies()` so tests stay
   deterministic (no sleeps or threads).
+
+- Codex read-only review (`codex exec --sandbox read-only review --base main`):
+  - P2: reject symlinked `*.env` files so secrets are read only from the
+    supplied config directory.
+  - P2: a non-string `backend` value is a `ConfigError`, not `TypeError`.
+  - P2: Grok `webhook_url` must be https (loopback HTTP is not allowed).
+  - P2: the openclaw client timeout is fixed at 85 s and is not configurable.
+  - P2: the late-reply contract now delivers with `after_s=90` so a backend
+    that dropped replies at the fallback deadline would fail.
+  - P3: FakeBackend's pending reply queue is bounded and further submits are
+    refused rather than growing without limit.

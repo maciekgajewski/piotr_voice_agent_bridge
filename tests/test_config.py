@@ -105,7 +105,7 @@ webhook_url = "http://example.invalid/webhook"
         load_config(tmp_path)
 
 
-def test_grok_allows_http_on_loopback(tmp_path: Path) -> None:
+def test_grok_rejects_http_even_on_loopback(tmp_path: Path) -> None:
     _write_config(
         tmp_path,
         """
@@ -116,9 +116,8 @@ webhook_url = "http://127.0.0.1:8752/hook"
 """,
     )
     _write_env(tmp_path, f"GROK_WEBHOOK_KEY={UNIQUE_SECRET}\n")
-    config = load_config(tmp_path)
-    assert config.grok_webhook is not None
-    assert config.grok_webhook.webhook_url == "http://127.0.0.1:8752/hook"
+    with pytest.raises(ConfigError, match="https"):
+        load_config(tmp_path)
 
 
 def test_missing_secret_is_error(tmp_path: Path) -> None:
@@ -187,3 +186,44 @@ def test_secret_repr_hides_value() -> None:
     assert UNIQUE_SECRET not in repr(secret)
     assert UNIQUE_SECRET not in str(secret)
     assert os.getenv("GROK_WEBHOOK_KEY") != UNIQUE_SECRET
+
+
+def test_backend_non_string_is_config_error(tmp_path: Path) -> None:
+    _write_config(tmp_path, 'backend = ["fake"]\n')
+    with pytest.raises(ConfigError, match="backend must be"):
+        load_config(tmp_path)
+
+
+def test_openclaw_rejects_timeout_override(tmp_path: Path) -> None:
+    _write_config(
+        tmp_path,
+        """
+backend = "openclaw"
+
+[openclaw]
+timeout_seconds = 120
+""",
+    )
+    _write_env(tmp_path, f"OPENCLAW_TOKEN={UNIQUE_SECRET}\n")
+    with pytest.raises(ConfigError, match="fixed at 85"):
+        load_config(tmp_path)
+
+
+def test_env_symlink_is_rejected(tmp_path: Path) -> None:
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    _write_config(
+        config_dir,
+        """
+backend = "grok_webhook"
+
+[grok_webhook]
+webhook_url = "https://example.invalid/webhook"
+""",
+    )
+    outside = tmp_path / "outside.env"
+    outside.write_text(f"GROK_WEBHOOK_KEY={UNIQUE_SECRET}\n", encoding="utf-8")
+    outside.chmod(0o600)
+    (config_dir / "secrets.env").symlink_to(outside)
+    with pytest.raises(ConfigError, match="regular file in the config directory"):
+        load_config(config_dir)

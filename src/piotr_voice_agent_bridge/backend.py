@@ -39,6 +39,8 @@ class Backend(Protocol):
 class FakeBackend:
     """In-memory backend for tests. Replies are delivered only when flushed."""
 
+    pending_limit = 32
+
     def __init__(
         self,
         on_reply: ReplyCallback,
@@ -59,10 +61,15 @@ class FakeBackend:
             raise BackendUnreachable("fake backend is unreachable")
         if self._mode == "timeout":
             raise BackendTimeout("fake backend timed out")
+        if len(self._pending) >= self.pending_limit:
+            raise BackendRefused("fake backend pending reply queue is full")
         self.submitted.append(utterance)
         self._pending.append((utterance.utterance_id, self._reply_text))
 
-    def emit_replies(self) -> None:
+    def emit_replies(self, *, after_s: float = 0) -> None:
+        # after_s lets contract tests deliver a reply after the core's 90 s
+        # fallback; FakeBackend never drops replies based on elapsed time.
+        del after_s
         pending, self._pending = self._pending, []
         for utterance_id, text in pending:
             self._on_reply(utterance_id, text)

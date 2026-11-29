@@ -77,6 +77,16 @@ def production_config_dir() -> Path:
     return Path.home() / PRODUCTION_CONFIG_DIRNAME
 
 
+def _backend_name(value: object) -> BackendName:
+    if value == "fake":
+        return "fake"
+    if value == "grok_webhook":
+        return "grok_webhook"
+    if value == "openclaw":
+        return "openclaw"
+    raise ConfigError("backend must be 'fake', 'grok_webhook' or 'openclaw'")
+
+
 def load_config(directory: Path) -> AppConfig:
     """Load config.toml and *.env from ``directory`` only.
 
@@ -96,9 +106,7 @@ def load_config(directory: Path) -> AppConfig:
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"invalid {CONFIG_FILENAME}") from exc
 
-    backend = raw.get("backend")
-    if backend not in _BACKENDS:
-        raise ConfigError("backend must be 'fake', 'grok_webhook' or 'openclaw'")
+    backend = _backend_name(raw.get("backend"))
 
     secrets = _load_secrets(directory)
     grok: GrokWebhookSettings | None = None
@@ -118,6 +126,8 @@ def _load_secrets(directory: Path) -> dict[str, Secret]:
         path for path in directory.iterdir() if path.is_file() and path.suffix == ".env"
     )
     for path in env_files:
+        if path.is_symlink() or path.resolve().parent != directory:
+            raise ConfigError(f"{path.name} must be a regular file in the config directory")
         mode = path.stat().st_mode
         if mode & (stat.S_IRWXG | stat.S_IRWXO):
             raise ConfigError(f"{path.name} must not be group- or world-accessible")
@@ -179,20 +189,19 @@ def _parse_grok(section: object, secrets: Mapping[str, Secret]) -> GrokWebhookSe
 
 def _parse_openclaw(section: object, secrets: Mapping[str, Secret]) -> OpenclawSettings:
     raw = section if isinstance(section, dict) else {}
+    if "timeout_seconds" in raw:
+        raise ConfigError("openclaw.timeout_seconds is fixed at 85")
     base_url = raw.get("base_url", "http://127.0.0.1:18789")
     model = raw.get("model", "openclaw/voice")
-    timeout = raw.get("timeout_seconds", 85)
     if not isinstance(base_url, str) or not base_url:
         raise ConfigError("openclaw.base_url must be a non-empty string")
     if not isinstance(model, str) or not model:
         raise ConfigError("openclaw.model must be a non-empty string")
-    if not isinstance(timeout, int | float) or isinstance(timeout, bool) or timeout <= 0:
-        raise ConfigError("openclaw.timeout_seconds must be a positive number")
     _validate_loopback_url(base_url)
     return OpenclawSettings(
         base_url=base_url,
         model=model,
-        timeout_seconds=float(timeout),
+        timeout_seconds=85.0,
         api_key=_require_secret(secrets, "OPENCLAW_TOKEN"),
     )
 
@@ -201,9 +210,7 @@ def _validate_webhook_url(url: str) -> None:
     parsed = urlparse(url)
     if parsed.scheme == "https" and parsed.hostname:
         return
-    if parsed.scheme == "http" and parsed.hostname in _LOOPBACK_HOSTS:
-        return
-    raise ConfigError("grok_webhook.webhook_url must be https, or http on loopback")
+    raise ConfigError("grok_webhook.webhook_url must be https")
 
 
 def _validate_loopback_url(url: str) -> None:

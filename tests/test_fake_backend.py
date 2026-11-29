@@ -2,6 +2,7 @@ from collections.abc import Callable
 
 from piotr_voice_agent_bridge.backend import (
     Backend,
+    BackendRefused,
     FakeBackend,
     ReplyCallback,
     build_backend,
@@ -14,7 +15,7 @@ from tests.contract_suite import BackendContractSuite, collect_replies, sample_u
 class TestFakeBackendContract(BackendContractSuite):
     __test__ = True
 
-    def make_ok(self, on_reply: ReplyCallback) -> tuple[Backend, Callable[[], None]]:
+    def make_ok(self, on_reply: ReplyCallback) -> tuple[Backend, Callable[..., None]]:
         backend = FakeBackend(on_reply, reply_text="Tak.")
         return backend, backend.emit_replies
 
@@ -77,3 +78,28 @@ def test_utterance_rejects_empty_text() -> None:
     except ValueError:
         return
     raise AssertionError("expected ValueError")
+
+
+def test_fake_backend_pending_queue_is_bounded() -> None:
+    replies: list[tuple[str, str]] = []
+    backend = FakeBackend(collect_replies(replies))
+    for i in range(backend.pending_limit):
+        backend.submit(
+            Utterance(
+                utterance_id=f"utt-{i}",
+                satellite="sat",
+                area="study",
+                text="ping",
+                speaker=None,
+                follow_up=False,
+                history=(),
+            )
+        )
+    try:
+        backend.submit(sample_utterance())
+    except BackendRefused as exc:
+        assert "queue is full" in str(exc)
+        backend.emit_replies()
+        assert len(replies) == backend.pending_limit
+        return
+    raise AssertionError("expected BackendRefused when the pending queue is full")
