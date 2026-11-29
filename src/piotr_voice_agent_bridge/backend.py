@@ -28,6 +28,7 @@ the backend.
 """
 
 import threading
+import time
 from collections.abc import Callable
 from typing import Literal, Protocol, assert_never, runtime_checkable
 
@@ -87,6 +88,7 @@ class FakeBackend:
         reply_text: str = "Tak.",
         server: FakeServer | None = None,
         pending_limit: int = 32,
+        request_timeout_s: float | None = None,
     ) -> None:
         self._on_reply = on_reply
         self._on_failure = on_failure
@@ -95,6 +97,7 @@ class FakeBackend:
         # Test-only alias of server.received; not used by production code.
         self.submitted = self.server.received
         self.pending_limit = pending_limit
+        self.request_timeout_s = request_timeout_s
         self._pending: list[str] = []
         self._in_transit: set[str] = set()
         self._inflight = 0
@@ -161,6 +164,8 @@ class FakeBackend:
                     return
             if record:
                 self.server.record_received(utterance)
+                if self.request_timeout_s is not None:
+                    self._wait_for_request_deadline(utterance.utterance_id)
                 return
             if flush_failure is not None:
                 try:
@@ -172,6 +177,37 @@ class FakeBackend:
             with self._lock:
                 if not released:
                     self._inflight -= 1
+
+    def _wait_for_request_deadline(self, utterance_id: str) -> None:
+        timeout_s = self.request_timeout_s
+        if timeout_s is None:
+            return
+        clock_deadline = self.server.clock.now + timeout_s
+        wall_deadline = time.monotonic() + timeout_s
+        while True:
+            with self._lock:
+                if self._closed or self._close_returned or utterance_id not in self._pending:
+                    return
+                timed_out = (
+                    self.server.clock.now >= clock_deadline or time.monotonic() >= wall_deadline
+                )
+                if timed_out:
+                    self._pending.remove(utterance_id)
+                    self._flushing += 1
+            if timed_out:
+                try:
+                    self._invoke(self._on_failure, utterance_id, "timeout")
+                finally:
+                    with self._lock:
+                        self._flushing -= 1
+                return
+            remaining = min(
+                0.02,
+                clock_deadline - self.server.clock.now,
+                wall_deadline - time.monotonic(),
+            )
+            if remaining > 0:
+                time.sleep(remaining)
 
     def _invoke(self, callback: Callable[..., None], *args: object) -> None:
         if self._before_callback is not None:

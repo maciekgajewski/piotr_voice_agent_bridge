@@ -132,10 +132,10 @@ class FakeServer:
                 if remaining <= 0:
                     return "timeout"
                 result = self.gate.wait(timeout_s=remaining)
-                if result != "timeout":
-                    return result
                 if self.clock.now >= clock_deadline or time.monotonic() >= wall_deadline:
                     return "timeout"
+                if result != "timeout":
+                    return result
         except BaseException as exc:
             self.record_worker_error(exc)
             return "shutdown"

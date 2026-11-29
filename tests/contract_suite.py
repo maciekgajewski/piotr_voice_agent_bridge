@@ -269,7 +269,8 @@ class BackendContractSuite:
             raise AssertionError("adapters that opt out of late replies must set adapter_timeout_s")
         with self._running() as (harness, collected):
             run_submit(harness.backend, sample_utterance())
-            harness.server.gate.wait_held(1)
+            harness.server.gate.open()
+            harness.server.wait_received(1)
             assert collected.failures == []
             assert collected.replies == []
             timeout_s = self.adapter_timeout_s
@@ -332,6 +333,9 @@ class BackendContractSuite:
                 "unreachable must be reported without the remote receiving a payload"
             )
             assert collected.replies == []
+            assert harness.server.received == [], (
+                "an unreachable request must never reach the server"
+            )
 
     def test_close_abandons_pending(self) -> None:
         with self._running() as (harness, collected):

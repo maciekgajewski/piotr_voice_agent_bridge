@@ -178,3 +178,12 @@
     deadline, waits for the adapter to process the clock, asserts
     silence, then crosses the deadline.
 
+- Codex review (fourteenth pass):
+  - P2: the unreachable contract now also asserts the server received
+    nothing.
+  - P2: the unanswered-timeout contract opens the gate, confirms receipt,
+    withholds the reply, then advances the clock across the deadline.
+    FakeBackend honours an optional request_timeout_s after acceptance.
+  - P2: FakeServer.accept rechecks the deadline before treating a late
+    gate open as acceptance, with a regression test.
+

@@ -62,6 +62,7 @@ class TestFakeBackendTimeoutContract(BackendContractSuite):
             reply_text=reply_text,
             server=server,
             pending_limit=pending_limit,
+            request_timeout_s=timeout_s,
         )
         return BackendHarness(
             backend=backend,
@@ -296,6 +297,22 @@ def test_close_does_not_invoke_callback_after_return() -> None:
     release.set()
     thread.join(timeout=1)
     assert delivered == []
+
+
+def test_accept_times_out_if_gate_opens_after_deadline() -> None:
+    server = FakeServer(gate_open=False, gate_timeout_s=85.0)
+    results: list[str] = []
+
+    def worker() -> None:
+        results.append(server.accept(sample_utterance()))
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    server.gate.wait_held(1)
+    server.clock.advance(85.1)
+    server.gate.open()
+    thread.join(timeout=1)
+    assert results == ["timeout"]
 
 
 def test_gate_timeout_emits_timeout_failure() -> None:
