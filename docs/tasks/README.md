@@ -40,7 +40,9 @@ agent, and store the credential). They are not tasks in this repo.
   if a hub send fails after the future is registered. The reconnect
   backoff sleep can be left pending if ``run()`` is cancelled. The
   two-satellite busy-playback test should confirm satellite B's playback
-  more tightly.
+  more tightly. A speak retry started just before the 20 s deadline still
+  gets the full send and acknowledgement timeouts; cap those waits at the
+  time remaining under the deadline.
 - T-006: the openclaw HTTP client must ignore proxy environment variables and
   must not follow redirects. The fixed 85 s client timeout starts when
   ``submit`` begins, so connection time counts toward the deadline; use one

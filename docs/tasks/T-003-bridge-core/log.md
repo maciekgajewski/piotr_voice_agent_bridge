@@ -167,3 +167,12 @@
   sleep can be left pending if ``run()`` is cancelled; confirm B's
   playback in the two-satellite test. The now-fixed copied-submit and
   speak-thread-id notes were dropped from that list.
+
+- Codex review session ``01a2287c-5401-7633-9fd2-d2d11d163c3d`` (one
+  round). No P1s. Deferred the already-carried-forward P2s: the
+  synchronous ``BackendError`` fallback on the event consumer, and the
+  ``wait_reply()``/``close()`` race that can drop an already-resolved
+  acknowledgement. Also deferred a new P2: a speak retry started just
+  before the 20 s deadline still gets the full send and acknowledgement
+  timeouts; added to the carry-forward list. Deferred the P3: CLI logs
+  to stdout.
