@@ -403,7 +403,16 @@ def test_early_reply_does_not_leak_a_slot() -> None:
         collected.wait_replies(1)
         assert collected.replies == [("utt-1", "Tak.")]
         allow.set()
-        time.sleep(0.05)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            with backend._lock:
+                in_transit = "utt-1" in backend._in_transit
+            if not in_transit:
+                break
+            time.sleep(0.01)
+        else:
+            raise AssertionError("POST worker did not finish after the early reply")
+        assert collected.failures == []
         backend.submit(sample_utterance("utt-2"))
         server.wait_received(2)
     finally:
@@ -415,6 +424,13 @@ def test_early_reply_does_not_leak_a_slot() -> None:
 def test_malformed_webhook_response_is_unreachable() -> None:
     ready = threading.Event()
     port: list[int] = []
+    unhandled: list[BaseException] = []
+    previous_hook = threading.excepthook
+
+    def hook(args: threading.ExceptHookArgs) -> None:
+        if args.exc_value is not None:
+            unhandled.append(args.exc_value)
+        previous_hook(args)
 
     def serve() -> None:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -435,26 +451,31 @@ def test_malformed_webhook_response_is_unreachable() -> None:
         finally:
             sock.close()
 
-    thread = threading.Thread(target=serve, daemon=True)
-    thread.start()
-    assert ready.wait(timeout=1.0)
-    on_reply, on_failure, collected = collect_events()
-    backend = _make_backend(
-        on_reply,
-        on_failure,
-        f"http://127.0.0.1:{port[0]}/webhook",
-        pending_limit=1,
-    )
+    threading.excepthook = hook
     try:
-        backend.submit(sample_utterance("utt-malformed"))
-        collected.wait_failures(1, timeout_s=2.0)
-        assert collected.failures == [("utt-malformed", "unreachable")]
-        assert collected.replies == []
-        # The in-transit slot must have been released.
-        backend.submit(sample_utterance("utt-after"))
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        assert ready.wait(timeout=1.0)
+        on_reply, on_failure, collected = collect_events()
+        backend = _make_backend(
+            on_reply,
+            on_failure,
+            f"http://127.0.0.1:{port[0]}/webhook",
+            pending_limit=1,
+        )
+        try:
+            backend.submit(sample_utterance("utt-malformed"))
+            collected.wait_failures(1, timeout_s=2.0)
+            assert collected.failures == [("utt-malformed", "unreachable")]
+            assert collected.replies == []
+            # The in-transit slot must have been released.
+            backend.submit(sample_utterance("utt-after"))
+            assert unhandled == []
+        finally:
+            backend.close()
+            thread.join(timeout=1.0)
     finally:
-        backend.close()
-        thread.join(timeout=1.0)
+        threading.excepthook = previous_hook
 
 
 def test_reply_rejects_non_loopback_bind_host() -> None:

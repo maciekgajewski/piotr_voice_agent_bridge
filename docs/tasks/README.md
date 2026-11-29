@@ -9,7 +9,7 @@ Priority is the table order. Status is `planned`, `in progress`, `blocked` or
 | [T-002](T-002-backend/) | Backend interface, config selection, FakeBackend, contract tests | done |
 | [T-003](T-003-bridge-core/) | Bridge core against a fake hub and the FakeBackend (see carry-forwards) | done |
 | [T-004](T-004-grok-webhook/) | Grok webhook backend and the `/reply` endpoint (fake HTTP) | in progress |
-| T-005 | Grok dry-run gate (waits for M-1/M-1b/M-2; stop if the median is over 45 s) | planned |
+| T-005 | Grok dry-run gate (waits for M-1/M-1b/M-1c/M-2; stop if the median is over 45 s) | planned |
 | T-006 | openclaw adapter, tested only against a fake server and the FakeBackend contract suite | planned |
 | T-007 | openclaw dry run (waits for M-3) | planned |
 | T-008 | Deploy the bridge (needs Maciej's go) | planned |
@@ -18,7 +18,10 @@ Priority is the table order. Status is `planned`, `in progress`, `blocked` or
 
 M-1 (Maciej: Ryszard bot, webhook routine, Auto-review rule), M-1b
 (Piotr Sysadmin: dedicated reply account and forced-command
-``authorized_keys``), and M-2 (Maciej: webhook key and config) are
+``authorized_keys``), M-1c (project manager bot: generate the reply key
+pair on the box, store the private key, pin the host key, and hand the
+public key to the sysadmin), and M-2 (Maciej: ``GROK_WEBHOOK_KEY`` in
+the 0600 env file, and config) are
 described in ``docs/grok-webhook-routine.md``. M-3 is done by Maciej or
 the openclaw account owner (enable the openclaw endpoint, create the
 restricted voice agent, and store the credential). They are not tasks in

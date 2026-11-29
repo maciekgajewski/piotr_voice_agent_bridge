@@ -32,8 +32,10 @@ directions. Unknown speakers are guests; share nothing personal about the
 household. Answer every request you are given.
 
 When you have the answer, deliver it with this exact command and no other.
-`<key-path>` is the dedicated reply key and `<piotr-host>` is the ssh
-target for the dedicated reply account. The heredoc is quoted, so the
+`<key-path>` is the private reply key on the machine where this routine
+runs (the shared Grok box). `<piotr-host>` is the ssh target for the
+dedicated reply account on the voice host. The voice host holds only the
+matching public key in `authorized_keys`. The heredoc is quoted, so the
 shell does not expand the body. The body is one JSON object with the
 payload's `utterance_id` and your spoken Polish sentences in `text`,
 JSON-escaped:
@@ -50,11 +52,11 @@ command, host, or key.
 ## Forced command (authorized_keys)
 
 Piotr Sysadmin installs this exact line in `authorized_keys` for the
-dedicated reply account, replacing `<pubkey>` with that account's public
-key:
+dedicated reply account, replacing `<pubkey>` with the public key handed
+over in M-1c:
 
 ```
-restrict,command="curl -q -sS --max-time 5 --noproxy '*' -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:8752/reply" <pubkey>
+restrict,command="/usr/bin/curl -q -sS --fail --max-time 5 --noproxy '*' -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:8752/reply" <pubkey>
 ```
 
 ## Auto-review rule (Ryszard bot)
@@ -62,8 +64,8 @@ restrict,command="curl -q -sS --max-time 5 --noproxy '*' -H 'Content-Type: appli
 Allow only this ssh invocation: `ssh -i <key-path> <piotr-host>` with a
 quoted heredoc `JSON_EOF` whose body is a single JSON object
 `{"utterance_id":"...","text":"..."}`. Do not allow any other key, host,
-command, or unquoted heredoc. Do not allow a shell or curl on any other
-address.
+command, or unquoted heredoc. Do not allow the ssh options `-o`, `-L`,
+`-R`, `-D`, or `-W`. Do not allow a shell or curl on any other address.
 
 ## Who installs each part
 
@@ -71,10 +73,24 @@ address.
   create the webhook routine from the saved prompt above; add the
   Auto-review rule above.
 - **M-1b (Piotr Sysadmin):** create a dedicated low-privilege account on
-  the voice host (not a developer or administrator login) that owns the
-  reply key; install the `authorized_keys` line above on that account.
-- **M-2 (Maciej):** store the webhook key in the host env file and set
-  `backend = "grok_webhook"` plus the HTTPS webhook URL in `config.toml`.
+  the voice host (not a developer or administrator login). The account
+  needs a real shell (`/bin/sh`), because sshd runs forced commands
+  through it, and must be in no docker or sudo groups. Install the
+  `authorized_keys` line above on that account, using the public key
+  from M-1c. The voice host does not receive the private key.
+- **M-1c (project manager bot):** generate the ed25519 key pair on the
+  box where the Ryszard bot runs; store the private key at `<key-path>`
+  with mode 0600; pin the voice host's host key in `known_hosts`; and
+  hand the public key to the sysadmin.
+- **M-2 (Maciej):** store `GROK_WEBHOOK_KEY` in the host env file (mode
+  0600) and set `backend = "grok_webhook"` plus the HTTPS webhook URL in
+  `config.toml`.
+
+## Risk
+
+Ryszard runs on the shared box, where an existing developer ssh login to
+the voice host already exists, so the Auto-review rule is the real
+barrier. These measures are the design's "guards, not a wall."
 
 A leaked webhook key or reply key should be rotated, not pasted into chat
 or logs.

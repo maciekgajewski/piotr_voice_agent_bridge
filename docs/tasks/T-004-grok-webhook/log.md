@@ -103,3 +103,40 @@
   the POST deadline is still per socket step; ``close()`` can take about
   192 s in the worst case; the id-keyed TTL timer has a 50 ms resubmit
   window.
+
+- Manager re-review of PR #4 at ``82de28c``: CHANGES REQUESTED. No Codex
+  on this round (manager instruction). Fixed both blockers and the nits.
+
+  Blocker 1: an early ``/reply`` no longer makes ``_post`` report
+  ``on_failure("unreachable")``. ``_post`` now has a ``handled`` flag,
+  set on the ``_completed`` and closed branches after a 200, and the
+  ``finally`` block skips the failure when that flag is set. Added
+  ``assert collected.failures == []`` to
+  ``test_early_reply_does_not_leak_a_slot``, after the POST worker is
+  allowed to finish so the assertion actually sees a stray failure.
+
+  Mutation (temporary removal of the ``handled`` flag and of the
+  ``finally`` skip, then restored):
+  ``test_early_reply_does_not_leak_a_slot`` fails
+  (``assert collected.failures == []``; got
+  ``[('utt-1', 'unreachable')]``).
+
+  Blocker 2: ``docs/grok-webhook-routine.md`` now states that the
+  private key lives at ``<key-path>`` on the machine where the Ryszard
+  bot runs, and the voice host holds only the public key in
+  ``authorized_keys``. Added M-1c (project manager bot: generate the
+  ed25519 pair on the box, store the private key at ``<key-path>``
+  mode 0600, pin the voice host's host key in ``known_hosts``, hand
+  the public key to the sysadmin). M-1b now requires a real
+  ``/bin/sh`` shell and no docker or sudo groups. Added a Risk note:
+  Ryszard runs on the shared box, where an existing developer ssh
+  login to the voice host already exists, so the Auto-review rule is
+  the real barrier (the design's "guards, not a wall"). Synced
+  ``docs/design.md`` §4.3, §7, and §9 and the tasks README.
+
+  Nits: forced command uses ``/usr/bin/curl`` and ``--fail``; the
+  Auto-review rule also forbids ``-o``, ``-L``, ``-R``, ``-D``, and
+  ``-W``; M-2 names ``GROK_WEBHOOK_KEY`` and mode 0600; the outer
+  ``except`` logs the exception type name only; the malformed-response
+  test hooks ``threading.excepthook`` and asserts no unhandled thread
+  exception occurred.

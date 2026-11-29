@@ -350,6 +350,7 @@ class GrokWebhookBackend:
     def _post(self, utterance: Utterance, deadline: float) -> None:
         failure: FailureKind | None = None
         accepted = False
+        handled = False
         try:
             try:
                 status = post_webhook(
@@ -374,10 +375,12 @@ class GrokWebhookBackend:
                 with self._lock:
                     if self._closed or self._close_returned:
                         accepted = False
+                        handled = True
                         return
                     if utterance.utterance_id in self._completed:
                         self._completed.discard(utterance.utterance_id)
                         accepted = False
+                        handled = True
                         return
                     self._pending.add(utterance.utterance_id)
                     worker = threading.Thread(
@@ -388,22 +391,28 @@ class GrokWebhookBackend:
                     )
                     self._workers.append(worker)
                     worker.start()
-        except Exception:
-            # Fixed kind and message only; never log or re-raise the exception
-            # text (it may contain the Bearer key).
+        except Exception as exc:
+            # Fixed kind only; log the exception type name, never the
+            # message (it may contain the Bearer key).
             failure = "unreachable"
             accepted = False
+            logger.info(
+                "webhook unreachable for %s (%s)",
+                utterance.utterance_id,
+                type(exc).__name__,
+            )
         finally:
             with self._lock:
                 self._in_transit.discard(utterance.utterance_id)
                 closed = self._closed or self._close_returned
                 if not accepted:
                     self._pending.discard(utterance.utterance_id)
-            if not accepted and failure is None:
-                failure = "unreachable"
-            if failure is not None and not closed:
-                logger.info("webhook %s for %s", failure, utterance.utterance_id)
-                self._invoke(self._on_failure, utterance.utterance_id, failure)
+            if not handled:
+                if not accepted and failure is None:
+                    failure = "unreachable"
+                if failure is not None and not closed:
+                    logger.info("webhook %s for %s", failure, utterance.utterance_id)
+                    self._invoke(self._on_failure, utterance.utterance_id, failure)
 
     def _expire_pending(self, utterance_id: str) -> None:
         """Drop an unanswered slot so a silent Grok run cannot fill the queue."""

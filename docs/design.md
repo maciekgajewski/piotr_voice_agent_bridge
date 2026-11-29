@@ -91,12 +91,14 @@ What the core does:
 2. The run is fresh: its saved prompt plus the payload. It answers in 1–3
    spoken Polish sentences.
 3. The run replies over ssh to the voice host (`ssh -i <key-path>
-   <piotr-host>`) and sends `{utterance_id, text}` on standard input. A
-   forced command on a dedicated low-privilege account POSTs that body to
+   <piotr-host>`) and sends `{utterance_id, text}` on standard input. The
+   private key stays at `<key-path>` on the machine where the routine
+   runs; the voice host holds only the public key. A forced command on a
+   dedicated low-privilege account POSTs that body to
    `http://127.0.0.1:8752/reply`. The exact invocation, `authorized_keys`
-   line, Auto-review rule, and who installs each part (M-1, M-1b, M-2)
-   are in `docs/grok-webhook-routine.md`. The bridge serves `/reply` on
-   `127.0.0.1` only.
+   line, Auto-review rule, and who installs each part (M-1, M-1b, M-1c,
+   M-2) are in `docs/grok-webhook-routine.md`. The bridge serves `/reply`
+   on `127.0.0.1` only.
 4. The bot is a new dedicated **"Ryszard"** bot with no connectors.
 
 **Verified** in the Grok Bot docs (19 Nov 2026): the Bearer key, 200 = run
@@ -200,13 +202,17 @@ provider charges. Latency: an estimate of 5–20 s end to end.
   in git, logs or chat. A leaked key or credential should be rotated.
 - **Shell weak spot (Grok, accepted):** the webhook run reaches the host
   over ssh as a dedicated low-privilege account, not a developer or
-  administrator login. Two guards reduce the risk:
+  administrator login. The private key stays on the machine where the
+  routine runs; the voice host holds only the public key. Two guards
+  reduce the risk:
   - a separate ssh key with a forced command, so it can only POST the
     stdin body to loopback `/reply`;
   - an Auto-review rule on the Ryszard bot that allows only that ssh
     invocation (see `docs/grok-webhook-routine.md`).
 
-  The host is shared with other bots, so these are guards, not a hard wall.
+  The routine runs on the shared box, where an existing developer ssh
+  login to the voice host already exists, so the Auto-review rule is the
+  real barrier. These are guards, not a hard wall.
 
 ## 8. Decisions (resolved 29 Nov 2026; Maciej can change any of them)
 
@@ -229,7 +235,8 @@ provider charges. Latency: an estimate of 5–20 s end to end.
 
 Each task is one `T-NNN-slug/` directory with `plan.md` and `log.md`, one
 branch, one PR, and a read-only Codex review. **M-1** and **M-2** are done
-by Maciej; **M-1b** is done by Piotr Sysadmin.
+by Maciej; **M-1b** is done by Piotr Sysadmin; **M-1c** is done by the
+project manager bot.
 
 **Phase 0: build and measure (no speaking, no production change)**
 
@@ -245,9 +252,15 @@ by Maciej; **M-1b** is done by Piotr Sysadmin.
 - **M-1** Maciej creates the "Ryszard" bot, its webhook routine from the
   drafted prompt, and the Auto-review rule.
 - **M-1b** Piotr Sysadmin creates the dedicated low-privilege reply
-  account and installs the forced-command `authorized_keys` line.
-- **M-2** Maciej stores the webhook key in the env file on the host and
-  sets the webhook URL in config.
+  account (a real `/bin/sh` shell, no docker or sudo groups) and
+  installs the forced-command `authorized_keys` line with the public
+  key from M-1c.
+- **M-1c** The project manager bot generates the ed25519 key pair on
+  the box where the Ryszard bot runs, stores the private key at
+  `<key-path>` (mode 0600), pins the voice host's host key in
+  `known_hosts`, and hands the public key to the sysadmin.
+- **M-2** Maciej stores `GROK_WEBHOOK_KEY` in the env file on the host
+  (mode 0600) and sets the webhook URL in config.
 - **T-005** **Grok dry-run gate:**
   - 10 canned Polish questions go to the webhook, and the replies are only
     logged;
