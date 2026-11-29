@@ -77,3 +77,11 @@
     injecting a reply or failure.
   - P3: a present but non-table ``openclaw`` section is a ConfigError,
     instead of silently using defaults.
+
+- Codex review (second pass on the re-review):
+  - P2: emitters synchronize with ``close()`` so a callback not yet invoked
+    cannot run after ``close`` returns; a callback may still call ``close``.
+  - P2: ``FakeServer`` / ``Gate`` start open, so ordinary FakeBackend use
+    does not block transport workers. Contract tests pass a closed gate.
+  - P2: the contract suite waits for reply and failure callbacks instead of
+    asserting immediately after inject.

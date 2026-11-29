@@ -5,6 +5,7 @@ Later adapters (T-005, T-006) subclass ``BackendContractSuite`` and implement
 """
 
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -30,6 +31,20 @@ class Collected:
     replies: list[tuple[str, str]]
     failures: list[tuple[str, FailureKind]]
     reply_at: list[float] = field(default_factory=list)
+    _cond: threading.Condition = field(default_factory=threading.Condition)
+
+    def wait_replies(self, count: int, *, timeout_s: float = 1.0) -> None:
+        with self._cond:
+            if not self._cond.wait_for(lambda: len(self.replies) >= count, timeout=timeout_s):
+                raise AssertionError("reply callback was not delivered in time")
+
+    def wait_failures(self, count: int, *, timeout_s: float = 1.0) -> None:
+        with self._cond:
+            if not self._cond.wait_for(lambda: len(self.failures) >= count, timeout=timeout_s):
+                raise AssertionError("failure callback was not delivered in time")
+
+    def wait_quiet(self, timeout_s: float = 0.1) -> None:
+        time.sleep(timeout_s)
 
 
 @dataclass
@@ -44,10 +59,14 @@ def collect_events() -> tuple[ReplyCallback, FailureCallback, Collected]:
     collected = Collected(replies=[], failures=[])
 
     def on_reply(utterance_id: str, text: str) -> None:
-        collected.replies.append((utterance_id, text))
+        with collected._cond:
+            collected.replies.append((utterance_id, text))
+            collected._cond.notify_all()
 
     def on_failure(utterance_id: str, kind: FailureKind) -> None:
-        collected.failures.append((utterance_id, kind))
+        with collected._cond:
+            collected.failures.append((utterance_id, kind))
+            collected._cond.notify_all()
 
     return on_reply, on_failure, collected
 
@@ -102,7 +121,10 @@ def make_fake_harness(
     *,
     pending_limit: int = 32,
 ) -> BackendHarness:
-    backend = FakeBackend(on_reply, on_failure, reply_text=reply_text, pending_limit=pending_limit)
+    server = FakeServer(gate_open=False)
+    backend = FakeBackend(
+        on_reply, on_failure, reply_text=reply_text, server=server, pending_limit=pending_limit
+    )
     return BackendHarness(
         backend=backend,
         server=backend.server,
@@ -134,11 +156,15 @@ class BackendContractSuite:
         clock_holder: dict[str, TestClock] = {}
 
         def on_reply(utterance_id: str, text: str) -> None:
-            collected.reply_at.append(clock_holder["clock"].now)
-            collected.replies.append((utterance_id, text))
+            with collected._cond:
+                collected.reply_at.append(clock_holder["clock"].now)
+                collected.replies.append((utterance_id, text))
+                collected._cond.notify_all()
 
         def on_failure(utterance_id: str, kind: FailureKind) -> None:
-            collected.failures.append((utterance_id, kind))
+            with collected._cond:
+                collected.failures.append((utterance_id, kind))
+                collected._cond.notify_all()
 
         harness = self.make_harness(on_reply, on_failure, self.reply_text)
         clock_holder["clock"] = harness.server.clock
@@ -162,6 +188,7 @@ class BackendContractSuite:
             harness.server.gate.open()
             harness.server.wait_received(1)
             harness.emit_reply("utt-1", self.reply_text)
+            collected.wait_replies(1)
             assert collected.replies == [("utt-1", self.reply_text)]
         finally:
             harness.server.gate.shutdown()
@@ -173,6 +200,7 @@ class BackendContractSuite:
         harness.server.gate.open()
         harness.server.wait_received(1)
         harness.emit_reply("utt-1", self.reply_text)
+        collected.wait_replies(1)
         assert collected.replies == [("utt-1", self.reply_text)]
         harness.backend.close()
 
@@ -184,6 +212,7 @@ class BackendContractSuite:
         harness.server.wait_received(2)
         harness.emit_reply("utt-2", "Druga odpowiedź.")
         harness.emit_reply("utt-1", self.reply_text)
+        collected.wait_replies(2)
         assert collected.replies == [
             ("utt-2", "Druga odpowiedź."),
             ("utt-1", self.reply_text),
@@ -196,6 +225,7 @@ class BackendContractSuite:
         harness.server.gate.open()
         harness.server.wait_received(1)
         harness.emit_reply("utt-1", self.reply_text, after_s=FALLBACK_S + 0.1)
+        collected.wait_replies(1)
         assert collected.reply_at, "a late reply must still invoke the callback"
         assert collected.reply_at[0] > FALLBACK_S, "callback time must be past the fallback"
         assert collected.replies == [("utt-1", self.reply_text)]
@@ -228,6 +258,7 @@ class BackendContractSuite:
             harness.server.wait_received(index)
             assert collected.failures == before
             harness.emit_failure(utterance_id, kind)
+            collected.wait_failures(len(before) + 1)
             assert collected.failures == before + [(utterance_id, kind)]
             assert collected.replies == []
         harness.backend.close()
@@ -240,6 +271,7 @@ class BackendContractSuite:
         harness.backend.close()
         harness.emit_reply("utt-1", self.reply_text)
         harness.emit_failure("utt-1", "timeout")
+        collected.wait_quiet()
         assert collected.replies == []
         assert collected.failures == []
 

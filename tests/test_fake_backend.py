@@ -17,6 +17,7 @@ from piotr_voice_agent_bridge.backend import (
     build_backend,
 )
 from piotr_voice_agent_bridge.config import AppConfig
+from piotr_voice_agent_bridge.testing import FakeServer
 from piotr_voice_agent_bridge.utterance import Utterance
 
 
@@ -130,7 +131,7 @@ def test_emit_replies_stops_if_a_callback_closes() -> None:
 
 def test_pending_limit_includes_in_flight_transport() -> None:
     on_reply, on_failure, _collected = collect_events()
-    backend = FakeBackend(on_reply, on_failure, pending_limit=1)
+    backend = FakeBackend(on_reply, on_failure, server=FakeServer(gate_open=False), pending_limit=1)
     backend.submit(sample_utterance("utt-1"))
     backend.emit_reply("utt-1", "x")
     try:

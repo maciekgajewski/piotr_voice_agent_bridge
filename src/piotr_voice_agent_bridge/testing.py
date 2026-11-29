@@ -30,11 +30,13 @@ class Gate:
     of raising in that thread.
     """
 
-    def __init__(self, timeout_s: float = 5.0) -> None:
+    def __init__(self, timeout_s: float = 5.0, *, start_open: bool = True) -> None:
         self._opened = threading.Event()
         self._shutdown = threading.Event()
         self._released = threading.Event()
         self._timeout_s = timeout_s
+        if start_open:
+            self.open()
 
     @property
     def is_open(self) -> bool:
@@ -59,9 +61,9 @@ class Gate:
 class FakeServer:
     """Test-only fake remote: payloads the adapter handed to its transport."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, gate_open: bool = True) -> None:
         self.received: list[Utterance] = []
-        self.gate = Gate()
+        self.gate = Gate(start_open=gate_open)
         self.clock = TestClock()
         self._lock = threading.Lock()
         self._worker_errors: list[BaseException] = []
