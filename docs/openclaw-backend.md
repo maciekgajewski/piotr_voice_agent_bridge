@@ -35,9 +35,183 @@ never commit it.
 
 M-3 (Maciej, or the openclaw account owner) enables the chat-completions
 endpoint, creates a dedicated restricted `voice` agent (no shell, no
-messaging tools), and stores the credential. This backend does not
-start, stop, or reconfigure that service, and it does not read its
-files.
+messaging tools), and stores the credential. See `Setting up openclaw
+(M-3)` below. This backend does not start, stop, or reconfigure that
+service, and it does not read its files.
+
+## Setting up openclaw (M-3)
+
+This is for the owner. The bridge does not start, stop, or reconfigure
+the openclaw service, and it does not read its files. The steps below
+are taken from Openclaw's public documentation and source (checked
+29 Nov 2026 against commit
+`e32f3ca1e055421f0e6c2df8dd1e5058947c34f3`). If a later Openclaw
+release changes a key, follow their current docs. Do not invent
+Openclaw config keys that are not listed here.
+
+### Notes for the owner
+
+1. A valid Gateway token grants full operator access to the Openclaw
+   instance, not a narrow per-endpoint credential. Keep it in the
+   0600 bridge env file only. Never log it, never print it, never
+   commit it.
+2. Binding the Gateway to loopback only is recommended if it currently
+   listens on the LAN. Set `gateway.bind` to `"loopback"`. Do not leave
+   it on `"lan"` if the only clients are local, such as this bridge.
+
+### 1. Confirm the port and bind the Gateway to loopback
+
+The default Gateway port is `18789` (after `--port`,
+`OPENCLAW_GATEWAY_PORT`, `gateway.port`, and any named-profile
+default). The bind key is `gateway.bind`. On ordinary hosts the
+default is `"loopback"` (local only). `"lan"` listens on all
+interfaces. In a detected container, an unset bind defaults to
+`"auto"`, which can listen on all interfaces; set `"loopback"`
+explicitly for a loopback-only listener.
+
+```json5
+{
+  gateway: {
+    port: 18789,
+    bind: "loopback",
+  },
+}
+```
+
+Sources: [Gateway configuration](https://docs.openclaw.ai/gateway/config-gateway)
+(`port` and `bind` field details; OpenAI-compatible endpoints).
+Source comments and defaults:
+[`src/config/zod-schema.gateway.ts`](https://github.com/openclaw/openclaw/blob/e32f3ca1e055421f0e6c2df8dd1e5058947c34f3/src/config/zod-schema.gateway.ts#L95-L123)
+(port default 18789, bind `"loopback"` means local only).
+
+### 2. Enable the chat-completions endpoint
+
+The OpenAI-compatible `POST /v1/chat/completions` endpoint is off by
+default. Enable it with `gateway.http.endpoints.chatCompletions.enabled`
+set to `true`. Omitting the key, or setting it to `false`, leaves the
+endpoint disabled. Restart the Gateway after changing this.
+
+```json5
+{
+  gateway: {
+    http: {
+      endpoints: {
+        chatCompletions: { enabled: true },
+      },
+    },
+  },
+}
+```
+
+Sources: [OpenAI chat completions](https://docs.openclaw.ai/gateway/openai-http-api)
+(disabled by default; enabling snippet).
+Runtime default:
+[`src/gateway/server-http-request.ts`](https://github.com/openclaw/openclaw/blob/e32f3ca1e055421f0e6c2df8dd1e5058947c34f3/src/gateway/server-http-request.ts#L264-L267)
+(`enabled ?? false`), and
+[`src/config/schema.help.runtime.ts`](https://github.com/openclaw/openclaw/blob/e32f3ca1e055421f0e6c2df8dd1e5058947c34f3/src/config/schema.help.runtime.ts#L293-L294)
+(default: false).
+
+### 3. Create a restricted `voice` agent
+
+The `agents.entries` object key is the stable agent id. Add an agent
+named `voice`, then restrict its tools in Openclaw's config (Openclaw
+reads `$OPENCLAW_CONFIG_PATH`; see their
+[config basics](https://docs.openclaw.ai/help/faq/config-basics)).
+
+```bash
+openclaw agents add voice --workspace <workspace>
+```
+
+Non-interactive `agents add` requires a name and, unless `--role` is
+supplied, `--workspace`. Then set:
+
+```json5
+{
+  agents: {
+    entries: {
+      voice: {
+        tools: {
+          profile: "minimal",
+          deny: ["group:runtime", "group:messaging"],
+        },
+      },
+    },
+  },
+}
+```
+
+- `tools.profile: "minimal"` is a base allowlist of `session_status`
+  and `gateway` (maintenance only). It does not include shell or
+  messaging tools. Do not use `"messaging"` for this agent; that
+  profile includes `group:messaging` and conversation/session send
+  tools.
+- `tools.deny: ["group:runtime", "group:messaging"]` is an explicit
+  block. Deny wins. `group:runtime` is `exec`, `process`, and
+  `code_execution` (`bash` is accepted as an alias for `exec`).
+  `group:messaging` is the `message` tool.
+
+Sources: [Per-agent entries](https://docs.openclaw.ai/gateway/config-agents/entries-and-multi-agent)
+(the entry key is the agent id; per-agent `tools.profile` / `deny`),
+[Tool policy](https://docs.openclaw.ai/gateway/config-tools/tool-policy)
+(profiles, tool groups, deny wins), and
+[`openclaw agents`](https://docs.openclaw.ai/cli/agents)
+(`agents add`).
+
+Not confirmed from public docs, so this is not a guess: there is no
+documented `agents add` flag that sets the tool profile or deny list
+at creation time, so set those keys in the config after adding the
+agent. `group:messaging` is only the `message` tool; channel plugin
+ids (for example chat-app tools) are separate. `profile: "minimal"`
+keeps them out of the base allowlist. If a later global grant would
+expose one, add that tool id to `deny` rather than inventing a
+catch-all key.
+
+### 4. The model `openclaw/voice` selects that agent
+
+Openclaw treats the OpenAI `model` field as an agent target.
+`openclaw/<agentId>` or `openclaw:<agentId>` routes to that agent, so
+`openclaw/voice` selects the `voice` agent. The bridge's model is
+fixed at `openclaw/voice`.
+
+Source: [OpenAI chat completions](https://docs.openclaw.ai/gateway/openai-http-api)
+(agent-first model contract), including the worked example
+`openclaw/research`.
+
+### 5. Issue or set the Gateway token, then store it for the bridge
+
+Openclaw calls this the Gateway token (a shared gateway secret). In
+token mode, authenticate with `Authorization: Bearer ...`. Set the
+token as `gateway.auth.token`, or as the environment variable
+`OPENCLAW_GATEWAY_TOKEN`, with `gateway.auth.mode` set to `"token"`.
+
+To generate and configure a persistent token:
+
+```bash
+openclaw doctor --generate-gateway-token
+```
+
+Restart the Gateway, then reveal the token on the Gateway host in an
+interactive terminal (the command refuses redirected or piped output):
+
+```bash
+openclaw gateway auth-token --show
+```
+
+Copy that value into the bridge host env file as `OPENCLAW_TOKEN`,
+mode 0600, filled in by the owner. The bridge does not read
+`OPENCLAW_GATEWAY_TOKEN`. If no persistent token is configured,
+Openclaw may issue a runtime-only token for that startup that cannot
+be recovered, so configure a stable token before pointing the bridge
+at the Gateway.
+
+Sources: [OpenAI chat completions](https://docs.openclaw.ai/gateway/openai-http-api)
+(authentication table and the security boundary: a valid Gateway
+token is an owner/operator credential),
+[Config basics](https://docs.openclaw.ai/help/faq/config-basics)
+(`gateway.auth.token`, `OPENCLAW_GATEWAY_TOKEN`, and
+`openclaw doctor --generate-gateway-token`), and
+[Run the Gateway](https://docs.openclaw.ai/cli/gateway/running)
+(`openclaw gateway auth-token --show`).
 
 ## Failure mapping
 
