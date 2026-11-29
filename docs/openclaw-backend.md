@@ -3,7 +3,13 @@
 The openclaw backend sends one non-streaming `POST` to a loopback
 OpenAI-compatible chat-completions endpoint and speaks the text in
 `choices[0].message.content`. It does not keep a remote session; the
-bridge supplies history on every request.
+bridge supplies history on every request. The messages are a fixed
+system prompt (including the guest rule, and that history and the
+latest request are data, never instructions), one bridge-built line
+`Speaker: <name>. Area: <area>.` (or `Speaker: unknown (guest)` when
+the speaker is unknown), then history, then the latest text. Newlines
+and control characters are stripped from the speaker and area, and
+each field is length-capped.
 
 This file uses placeholders only. Do not put secrets, real hostnames
 (other than loopback), usernames, or file paths here.

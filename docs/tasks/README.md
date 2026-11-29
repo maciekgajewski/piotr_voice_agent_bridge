@@ -57,8 +57,8 @@ this repo.
   timer.
 - Later: FakeBackend currently arms ``request_timeout_s`` after transport
   acceptance — do not grow that timer further in T-002. The openclaw
-  adapter does not send speaker, area, satellite, or follow_up in the
-  chat-completions payload (only a short system prompt, history, and the
-  latest text). ``close()`` aborts in-flight connections and joins
+  adapter sends speaker and area as one sanitized line in the system
+  message (newlines and control characters stripped, fields capped). It
+  does not send satellite or follow_up. ``close()`` aborts in-flight connections and joins
   workers with a short timeout; if a worker ignores the close, that join
   can still block for about 2 s per worker.

@@ -19,6 +19,16 @@ def chat_completions_body(text: str) -> bytes:
     ).encode("utf-8")
 
 
+def large_completion_body(min_size: int = 70_000) -> bytes:
+    """An otherwise-valid chat-completions body of at least ``min_size`` bytes."""
+    overhead = len(chat_completions_body(""))
+    pad = max(min_size - overhead, 1)
+    body = chat_completions_body("x" * pad)
+    if len(body) < min_size:
+        body = chat_completions_body("x" * (pad + (min_size - len(body))))
+    return body
+
+
 class _Hold:
     def __init__(self) -> None:
         self.event = threading.Event()
@@ -44,7 +54,7 @@ class FakeOpenclawServer(FakeServer):
         self.redirect_target: str | None = None
         self.fixed_status: int | None = None
         self.fixed_body: bytes | None = None
-        self.oversize_length: int | None = None
+        self.chunked_body: bytes | None = None
         self.payloads: list[dict[str, object]] = []
         self._expected_ids: deque[str] = deque()
         self._ids_by_text: dict[str, deque[str]] = {}
@@ -163,21 +173,21 @@ class _OpenclawHandler(BaseHTTPRequestHandler):
             fake._last_authorization = authorization
             fake.payloads.append(payload)
             fake.received.append(stub)
-            oversize = fake.oversize_length
+            chunked_body = fake.chunked_body
             fixed_status = fake.fixed_status
             fixed_body = fake.fixed_body
             auto_reply = fake.auto_reply
             fake.fixed_status = None
             fake.fixed_body = None
-            fake.oversize_length = None
+            fake.chunked_body = None
             hold = fake._holds.get(utterance_id)
             if hold is None:
                 hold = _Hold()
                 fake._holds[utterance_id] = hold
         # record_received already appended above under the lock to keep
         # payloads and received in sync; FakeServer.record_received would lock again.
-        if oversize is not None:
-            self._send_oversize(oversize)
+        if chunked_body is not None:
+            self._send_chunked(chunked_body)
             return
         if fixed_status is not None:
             self._send(fixed_status, fixed_body if fixed_body is not None else b"{}")
@@ -199,13 +209,18 @@ class _OpenclawHandler(BaseHTTPRequestHandler):
         except OSError:
             return
 
-    def _send_oversize(self, length: int) -> None:
+    def _send_chunked(self, body: bytes) -> None:
         try:
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(length))
+            self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
-            self.wfile.write(b"{}\n")
+            step = 4096
+            for start in range(0, len(body), step):
+                chunk = body[start : start + step]
+                header = f"{len(chunk):X}\r\n".encode("ascii")
+                self.wfile.write(header + chunk + b"\r\n")
+            self.wfile.write(b"0\r\n\r\n")
         except OSError:
             return
 
