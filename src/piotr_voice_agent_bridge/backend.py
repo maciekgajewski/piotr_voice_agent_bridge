@@ -111,16 +111,15 @@ class FakeBackend:
                 raise BackendRefused("fake backend pending reply queue is full")
             self._pending.append(utterance.utterance_id)
             self._inflight += 1
-        # The worker waits on the transport gate; submit itself must not.
-        worker = threading.Thread(
-            target=self._accept,
-            args=(utterance,),
-            daemon=True,
-            name=f"fake-backend-{utterance.utterance_id}",
-        )
-        worker.start()
-        with self._lock:
+            # Register and start under the lock so close() cannot miss the worker.
+            worker = threading.Thread(
+                target=self._accept,
+                args=(utterance,),
+                daemon=True,
+                name=f"fake-backend-{utterance.utterance_id}",
+            )
             self._workers.append(worker)
+            worker.start()
 
     def _accept(self, utterance: Utterance) -> None:
         try:

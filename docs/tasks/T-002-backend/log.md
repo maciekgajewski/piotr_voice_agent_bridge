@@ -85,3 +85,12 @@
     does not block transport workers. Contract tests pass a closed gate.
   - P2: the contract suite waits for reply and failure callbacks instead of
     asserting immediately after inject.
+
+- Codex review (third pass):
+  - P2: ``submit`` registers and starts the transport worker under the lock
+    so ``close()`` cannot miss it.
+  - P2: the out-of-order test waits for the ``utt-2`` callback before
+    injecting ``utt-1``, and does not assume callback scheduling order.
+  - P3: contract tests now close the backend in a ``finally`` / context
+    manager even when an assertion fails.
+
