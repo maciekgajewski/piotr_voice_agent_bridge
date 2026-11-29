@@ -8,6 +8,9 @@ from typing import Literal
 
 from piotr_voice_agent_bridge.utterance import Utterance
 
+AcceptResult = Literal["opened", "shutdown", "timeout", "refused", "unreachable"]
+ArmedError = Literal["refused", "unreachable", "timeout"]
+
 
 class TestClock:
     """Test-only clock that tests can advance without sleeping."""
@@ -101,8 +104,13 @@ class FakeServer:
         self.clock = TestClock()
         self._lock = threading.Lock()
         self._worker_errors: list[BaseException] = []
+        self._armed_error: ArmedError | None = None
 
-    def accept(self, utterance: Utterance) -> Literal["opened", "shutdown", "timeout"]:
+    def arm_error(self, kind: ArmedError) -> None:
+        """Fail the next accept before the remote receives a payload."""
+        self._armed_error = kind
+
+    def accept(self, utterance: Utterance) -> AcceptResult:
         """Hold the request until the gate opens, shuts down, or the deadline elapses.
 
         The deadline follows both the injected clock and wall time, so tests can
@@ -110,6 +118,9 @@ class FakeServer:
         """
         del utterance
         try:
+            if self._armed_error is not None:
+                kind, self._armed_error = self._armed_error, None
+                return kind
             clock_deadline = self.clock.now + self.gate_timeout_s
             wall_deadline = time.monotonic() + self.gate_timeout_s
             while True:

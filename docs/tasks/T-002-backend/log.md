@@ -169,3 +169,12 @@
     held (deadline armed), asserts no callback yet, then advances the
     clock past the deadline.
 
+- Codex review (thirteenth pass):
+  - P2: `assert_received_payload is a hook so openclaw can check the
+    messages it actually posts instead of a full Utterance equality.
+  - P2: unreachable is armed before submit and must fire without the
+    remote receiving a payload; refused and timeout stay post-receive.
+  - P2: the unanswered-timeout contract advances to just before the
+    deadline, waits for the adapter to process the clock, asserts
+    silence, then crosses the deadline.
+

@@ -68,6 +68,7 @@ class TestFakeBackendTimeoutContract(BackendContractSuite):
             server=backend.server,
             emit_reply=backend.emit_reply,
             emit_failure=backend.emit_failure,
+            arm_transport_error=backend.server.arm_error,
         )
 
 

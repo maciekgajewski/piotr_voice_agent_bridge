@@ -58,6 +58,7 @@ class BackendHarness:
     server: FakeServer
     emit_reply: Callable[..., None]
     emit_failure: Callable[..., None]
+    arm_transport_error: Callable[[FailureKind], None]
 
 
 def collect_events() -> tuple[ReplyCallback, FailureCallback, Collected]:
@@ -135,6 +136,7 @@ def make_fake_harness(
         server=backend.server,
         emit_reply=backend.emit_reply,
         emit_failure=backend.emit_failure,
+        arm_transport_error=backend.server.arm_error,
     )
 
 
@@ -160,6 +162,16 @@ class BackendContractSuite:
         pending_limit: int = 32,
     ) -> BackendHarness:
         raise NotImplementedError
+
+    def assert_received_payload(self, harness: BackendHarness, utterance: Utterance) -> None:
+        """Check the transport payload this adapter is designed to send.
+
+        FakeBackend and Grok send the full utterance. Openclaw should
+        override this and assert against the messages it actually posts.
+        """
+        assert harness.server.received[0] == utterance, (
+            "full utterance (speaker Anna, follow_up, area, satellite) must reach the transport"
+        )
 
     def _harness(self) -> tuple[BackendHarness, Collected]:
         collected = Collected(replies=[], failures=[])
@@ -260,7 +272,16 @@ class BackendContractSuite:
             harness.server.gate.wait_held(1)
             assert collected.failures == []
             assert collected.replies == []
-            harness.server.clock.advance(self.adapter_timeout_s + 0.1)
+            timeout_s = self.adapter_timeout_s
+            almost = max(timeout_s - 0.1, 0.0)
+            if almost > 0:
+                harness.server.clock.advance(almost)
+                collected.wait_quiet(0.2)
+                assert collected.failures == [], "timeout must not fire before the deadline"
+                assert collected.replies == []
+                harness.server.clock.advance(timeout_s + 0.1 - almost)
+            else:
+                harness.server.clock.advance(timeout_s + 0.1)
             collected.wait_failures(1)
             assert collected.failures == [("utt-1", "timeout")], (
                 "an unanswered request must time out without a harness-injected failure"
@@ -286,14 +307,12 @@ class BackendContractSuite:
             harness.backend.submit(utterance)
             harness.server.gate.open()
             harness.server.wait_received(1)
-            assert harness.server.received[0] == utterance, (
-                "full utterance (speaker Anna, follow_up, area, satellite) must reach the transport"
-            )
+            self.assert_received_payload(harness, utterance)
 
     def test_async_failure_after_submit(self) -> None:
         with self._running() as (harness, collected):
             harness.server.gate.open()
-            for index, kind in enumerate(("refused", "unreachable", "timeout"), start=1):
+            for index, kind in enumerate(("refused", "timeout"), start=1):
                 utterance_id = f"fail-{kind}"
                 before = list(collected.failures)
                 harness.backend.submit(sample_utterance(utterance_id))
@@ -303,6 +322,16 @@ class BackendContractSuite:
                 collected.wait_failures(len(before) + 1)
                 assert collected.failures == before + [(utterance_id, kind)]
                 assert collected.replies == []
+
+    def test_unreachable_before_remote_receives(self) -> None:
+        with self._running() as (harness, collected):
+            harness.arm_transport_error("unreachable")
+            run_submit(harness.backend, sample_utterance("fail-unreachable"))
+            collected.wait_failures(1)
+            assert collected.failures == [("fail-unreachable", "unreachable")], (
+                "unreachable must be reported without the remote receiving a payload"
+            )
+            assert collected.replies == []
 
     def test_close_abandons_pending(self) -> None:
         with self._running() as (harness, collected):

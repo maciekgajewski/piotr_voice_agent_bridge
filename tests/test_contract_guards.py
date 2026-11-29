@@ -30,6 +30,7 @@ class _BadSuite(BackendContractSuite):
             server=server,
             emit_reply=backend.emit_reply,
             emit_failure=backend.emit_failure,
+            arm_transport_error=server.arm_error,
         )
 
 
