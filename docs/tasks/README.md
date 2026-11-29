@@ -5,8 +5,8 @@ Priority is the table order. Status is `planned`, `in progress`, `blocked` or
 
 | Task | Scope | Status |
 |---|---|---|
-| [T-001](T-001-skeleton/) | Repo skeleton: AGENTS.md, `make check`, CI | in progress |
-| T-002 | Backend interface, config selection, FakeBackend, contract tests | planned |
+| [T-001](T-001-skeleton/) | Repo skeleton: AGENTS.md, `make check`, CI | done |
+| [T-002](T-002-backend/) | Backend interface, config selection, FakeBackend, contract tests | in progress |
 | T-003 | Bridge core against a fake hub and the FakeBackend | planned |
 | T-004 | Grok webhook backend and the `/reply` endpoint (fake HTTP) | planned |
 | T-005 | Grok dry-run gate (waits for M-1/M-2; stop if the median is over 45 s) | planned |
