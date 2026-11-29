@@ -51,7 +51,7 @@ What the core does:
    reconnects with backoff.
 2. On `transcript_final`, sends `release` at once, so the hub does not play its
    30 s timeout cue. The accepted cue is the acknowledgement. Then it calls
-   `backend.submit()`.
+   `backend.submit()` with the utterance defined in §2.
 3. **Dedupe:** when several satellites hear the same request, only the first is
    submitted within 3 s.
 4. **History:** keeps the last 6 turns per satellite, in memory only. They
@@ -163,8 +163,8 @@ provider charges. Latency: an estimate of 5–20 s end to end.
 
 ## 7. Privacy and security
 
-- **Grok:** the text after the wake phrase, the speaker name, the room and
-  recent history go to the Grok Bot cloud and stay in the bot's chat. Audio
+- **Grok:** the utterance fields in §2 — transcript, speaker name, room and
+  recent history — go to the Grok Bot cloud and stay in the bot's chat. Audio
   never leaves the host.
 - **Openclaw:** the text stays on the host only if its agent uses a local
   model; otherwise it goes to that agent's provider.
@@ -188,7 +188,8 @@ provider charges. Latency: an estimate of 5–20 s end to end.
 
 ## 8. Decisions (resolved 29 Nov 2026; Maciej can change any of them)
 
-1. Privacy: only the transcript text goes to the Grok cloud, never audio.
+1. Privacy: text fields only (no audio): transcript, speaker name, room,
+   recent history. The field list is the utterance in §2 (see also §7).
 2. Webhook plus bridge, behind the pluggable backend. Slack is dropped.
 3. A new dedicated "Ryszard" bot with no connectors.
 4. Answer every wake-phrase request. Unknown speakers are treated as guests,

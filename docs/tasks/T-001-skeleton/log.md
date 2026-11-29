@@ -25,3 +25,13 @@
     §4 and §7 say the full utterance (including speaker, room and history)
     is sent. This wording is already in the approved design. Left unchanged
     in T-001; confirm the field list with Maciej before T-004.
+
+- The public repo now exists (empty, default branch `main`). Push access on
+  piotr uses a repo-local `core.sshCommand` and the write deploy key
+  `~/.ssh/id_ed25519_voice_agent_bridge`. The hub repo's SSH config is
+  unchanged.
+- Codex P2 settled by the manager: §8 decision 1 now reads "text fields only
+  (no audio): transcript, speaker name, room, recent history" and points at
+  the utterance field list in §2 (see also §7). "Text only" means no audio
+  ever leaves the host; the payload remains `utterance_id`, `satellite`,
+  `area`, `text`, `speaker`, `follow_up` and `history`.
