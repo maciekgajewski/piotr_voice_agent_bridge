@@ -33,7 +33,9 @@ agent, and store the credential). They are not tasks in this repo.
   Dispatch that fallback separately.
 - Later: the production ``speak`` path records thread ids in an unbounded
   list used only by a test; observe the thread in the test instead. The
-  CLI should send logs to stdout to match the logging contract.
+  CLI should send logs to stdout to match the logging contract. The close-
+  race test still patches ``Handoff.submit`` with a copy of the closed-
+  check; pause a queue operation used by the real method instead.
 - T-006: the openclaw HTTP client must ignore proxy environment variables and
   must not follow redirects. The fixed 85 s client timeout starts when
   ``submit`` begins, so connection time counts toward the deadline; use one

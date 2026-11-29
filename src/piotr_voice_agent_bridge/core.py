@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import queue
 import threading
@@ -169,6 +170,7 @@ class Bridge:
         self._handoff_limit = handoff_limit
         self._dedupe_window_s = dedupe_window_s
         self._connected_at: float | None = None
+        self._stop: asyncio.Event | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._loop_thread_id: int | None = None
         self._handoff: Handoff | None = None
@@ -197,6 +199,7 @@ class Bridge:
         self._loop = asyncio.get_running_loop()
         self._loop_thread_id = threading.get_ident()
         self._speak_thread_ids = []
+        self._stop = asyncio.Event()
         self._handoff = Handoff(self._loop, self._on_handoff, limit=self._handoff_limit)
         self._backend = self._backend_factory(self._on_reply, self._on_failure)
         self._reconnect_backoff = RECONNECT_INITIAL_S
@@ -220,7 +223,9 @@ class Bridge:
                     and self._clock.now - connected_at >= RECONNECT_STABLE_S
                 ):
                     self._reconnect_backoff = RECONNECT_INITIAL_S
-                await self._clock.sleep(self._reconnect_backoff)
+                await self._sleep_or_stop(self._reconnect_backoff)
+                if self._closed:
+                    break
                 self._reconnect_backoff = min(self._reconnect_backoff * 2, RECONNECT_MAX_S)
         finally:
             await self._shutdown()
@@ -228,6 +233,8 @@ class Bridge:
     async def close(self) -> None:
         """Stop the core. Callbacks after this returns are ignored and not spoken."""
         self._closed = True
+        if self._stop is not None:
+            self._stop.set()
         if self._handoff is not None:
             self._handoff.close()
         if self._backend is not None:
@@ -241,6 +248,23 @@ class Bridge:
         if client is not None:
             await client.close()
 
+    async def _sleep_or_stop(self, seconds: float) -> None:
+        if self._closed or seconds <= 0:
+            return
+        stop = self._stop
+        if stop is None:
+            await self._clock.sleep(seconds)
+            return
+        sleep_task = asyncio.create_task(self._clock.sleep(seconds))
+        stop_task = asyncio.create_task(stop.wait())
+        _done, pending = await asyncio.wait(
+            {sleep_task, stop_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+        for task in pending:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
     def _on_reply(self, utterance_id: str, text: str) -> None:
         if self._handoff is None:
             return
@@ -252,6 +276,7 @@ class Bridge:
         self._handoff.submit(_FailureItem(utterance_id, kind))
 
     async def _connect_and_serve(self) -> None:
+        self._connected_at = None
         client = HubClient(self._hub_url)
         try:
             await client.connect()

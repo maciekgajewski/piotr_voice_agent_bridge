@@ -84,7 +84,7 @@ class HubClient:
     ) -> str:
         """Send a command and return its client id. Does not wait for ack."""
         if self._connection is None:
-            raise RuntimeError("hub client is not connected")
+            raise ConnectionError("hub client is not connected")
         self._next_id += 1
         command_id = f"c{self._next_id}"
         if len(command_id) > MAX_COMMAND_ID_CHARS:

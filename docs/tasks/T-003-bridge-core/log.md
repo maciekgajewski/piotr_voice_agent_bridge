@@ -95,3 +95,13 @@
   waits for ``clock.sleep`` before advancing. No safe T-002 FakeBackend
   bookkeeping trim was obvious without adding more, so that was left
   alone.
+
+- Codex review session ``01a2286b-bdbe-7351-8ba2-2fb184475fe6`` (round 1
+  of this review cycle). No P1s. Fixed in-scope P2s: a send on a cleared
+  connection now raises ``ConnectionError`` so reconnect can handle it;
+  ``_connected_at`` is cleared before each handshake so a later failed
+  connect cannot inherit a previous stable session; reconnect backoff
+  sleep is interrupted by ``close()``. Deferred: the synchronous
+  ``BackendError`` fallback on the event consumer (already carried
+  forward). Deferred P3s: the close-race test still copies
+  ``Handoff.submit``; the speak thread-id list; CLI logs to stdout.
