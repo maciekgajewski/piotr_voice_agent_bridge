@@ -17,3 +17,11 @@
   `create_repository` (or create-file / add-deploy-key) endpoint. The local
   tree is ready on branch `t-001-skeleton`, waiting for an empty public repo
   to push to.
+
+- Codex read-only review (`codex exec --sandbox read-only review --base main`)
+  of the local branch, because the GitHub PR does not exist yet:
+  - P3: moved the smoke-test import to module scope to match AGENTS.md.
+  - P2: §8 decision 1 says only transcript text goes to the Grok cloud, while
+    §4 and §7 say the full utterance (including speaker, room and history)
+    is sent. This wording is already in the approved design. Left unchanged
+    in T-001; confirm the field list with Maciej before T-004.
