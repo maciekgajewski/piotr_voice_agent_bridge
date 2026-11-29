@@ -28,9 +28,18 @@ agent, and store the credential). They are not tasks in this repo.
   - a full handoff drops the event and logs it without blocking;
   - callbacks after close() are ignored;
   - a reply that races with close is not spoken.
+- Later: the handoff drain currently awaits playback (including busy
+  retries) before the next backend callback, so a queued reply for another
+  satellite can sit past its 90 s silence deadline. Dispatch playback
+  separately. The same applies to a synchronous ``BackendError`` fallback
+  on the hub event consumer, which can delay ``release`` for other
+  satellites.
 - T-006: the openclaw HTTP client must ignore proxy environment variables and
   must not follow redirects. The fixed 85 s client timeout starts when
   ``submit`` begins, so connection time counts toward the deadline; use one
   deadline from submit through the response. FakeBackend currently arms
   ``request_timeout_s`` after transport acceptance — do not grow that timer
-  further in T-002.
+  further in T-002. The hub WebSocket client has the same proxy and
+  redirect exposure: disable proxy discovery and reject off-loopback
+  handshake redirects so the loopback-only URL contract holds for the
+  actual connection.

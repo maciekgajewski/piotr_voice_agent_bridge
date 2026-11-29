@@ -11,7 +11,7 @@ from websockets.asyncio.server import Server, ServerConnection, serve
 
 logger = logging.getLogger(__name__)
 
-SpeakMode = Literal["ack", "busy", "busy_then_ack"]
+SpeakMode = Literal["ack", "busy", "busy_then_ack", "silent"]
 
 
 class FakeHub:
@@ -178,6 +178,8 @@ class FakeHub:
                     {"type": "ack", "reply_to": command_id, "satellite": satellite, "data": {}}
                 )
             )
+            return
+        if typ == "speak" and self._speak_mode == "silent":
             return
         if typ != "speak":
             await connection.send(

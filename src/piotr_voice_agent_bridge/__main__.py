@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import logging
 import signal
 from pathlib import Path
@@ -45,8 +46,14 @@ def main(argv: list[str] | None = None) -> None:
 
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, _stop)
-        await stopping.wait()
-        await bridge.close()
+        stop_task = asyncio.create_task(stopping.wait(), name="stop-signal")
+        try:
+            await asyncio.wait({task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            stop_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await stop_task
+            await bridge.close()
         await task
 
     asyncio.run(run())

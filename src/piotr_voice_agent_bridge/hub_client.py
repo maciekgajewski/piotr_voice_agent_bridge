@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 from collections.abc import AsyncIterator
@@ -20,7 +21,9 @@ logger = logging.getLogger(__name__)
 
 CONNECT_TIMEOUT_S = 5.0
 COMMAND_REPLY_TIMEOUT_S = 5.0
+SEND_TIMEOUT_S = 5.0
 MAX_COMMAND_ID_CHARS = 128
+EVENT_QUEUE_SIZE = 256
 
 
 def validate_hub_url(url: str) -> str:
@@ -49,17 +52,20 @@ class HubClient:
         self.url = validate_hub_url(url)
         self._connection: Any = None
         self._replies: dict[str, asyncio.Future[dict[str, Any]]] = {}
-        self._events: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
+        self._events: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=EVENT_QUEUE_SIZE)
         self._reader: asyncio.Task[None] | None = None
+        self._reader_done = asyncio.Event()
         self._next_id = 0
         self._closed = False
 
     async def connect(self) -> None:
         self._connection = await asyncio.wait_for(connect(self.url), timeout=CONNECT_TIMEOUT_S)
+        self._reader_done = asyncio.Event()
         self._reader = asyncio.create_task(self._read_forever(), name="hub-reader")
 
     async def close(self) -> None:
         self._closed = True
+        self._reader_done.set()
         if self._reader is not None:
             self._reader.cancel()
             try:
@@ -67,9 +73,7 @@ class HubClient:
             except (asyncio.CancelledError, ConnectionClosed):
                 pass
             self._reader = None
-        if self._connection is not None:
-            await self._connection.close()
-            self._connection = None
+        await self._close_connection()
         for fut in self._replies.values():
             if not fut.done():
                 fut.cancel()
@@ -77,7 +81,11 @@ class HubClient:
 
     async def events(self) -> AsyncIterator[dict[str, Any]]:
         while not self._closed:
-            event = await self._events.get()
+            event = await self._next_event()
+            if event is None:
+                return
+            if event.get("type") == "_disconnected":
+                return
             yield event
 
     async def send_command(
@@ -85,6 +93,8 @@ class HubClient:
         typ: str,
         satellite: str,
         data: dict[str, Any] | None = None,
+        *,
+        expect_reply: bool = False,
     ) -> str:
         """Send a command and return its client id. Does not wait for ack."""
         if self._connection is None:
@@ -93,15 +103,23 @@ class HubClient:
         command_id = f"c{self._next_id}"
         if len(command_id) > MAX_COMMAND_ID_CHARS:
             raise RuntimeError("command id overflowed")
-        loop = asyncio.get_running_loop()
-        self._replies[command_id] = loop.create_future()
+        if expect_reply:
+            self._replies[command_id] = asyncio.get_running_loop().create_future()
         payload = {
             "type": typ,
             "id": command_id,
             "satellite": satellite,
             "data": data or {},
         }
-        await self._connection.send(json.dumps(payload, ensure_ascii=False))
+        try:
+            await asyncio.wait_for(
+                self._connection.send(json.dumps(payload, ensure_ascii=False)),
+                timeout=SEND_TIMEOUT_S,
+            )
+        except TimeoutError:
+            logger.warning("hub send timed out; closing connection")
+            await self._close_connection()
+            raise
         return command_id
 
     async def wait_reply(
@@ -114,6 +132,36 @@ class HubClient:
             return await asyncio.wait_for(asyncio.shield(fut), timeout=timeout_s)
         finally:
             self._replies.pop(command_id, None)
+
+    async def _close_connection(self) -> None:
+        connection = self._connection
+        self._connection = None
+        if connection is None:
+            return
+        try:
+            await asyncio.wait_for(connection.close(), timeout=SEND_TIMEOUT_S)
+        except Exception:
+            logger.debug("error closing hub connection", exc_info=True)
+
+    async def _next_event(self) -> dict[str, Any] | None:
+        while not self._closed:
+            try:
+                return self._events.get_nowait()
+            except asyncio.QueueEmpty:
+                if self._reader_done.is_set():
+                    return None
+            get_task = asyncio.create_task(self._events.get())
+            done_task = asyncio.create_task(self._reader_done.wait())
+            _done, pending = await asyncio.wait(
+                {get_task, done_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in pending:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            if get_task.done() and not get_task.cancelled():
+                return get_task.result()
+        return None
 
     async def _read_forever(self) -> None:
         assert self._connection is not None
@@ -146,6 +194,7 @@ class HubClient:
                 logger.info("hub connection closed")
             raise
         finally:
+            self._reader_done.set()
             try:
                 self._events.put_nowait({"type": "_disconnected"})
             except asyncio.QueueFull:

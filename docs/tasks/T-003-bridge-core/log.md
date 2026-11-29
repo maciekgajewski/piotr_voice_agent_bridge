@@ -28,3 +28,16 @@
   and set `__test__ = False` so pytest does not collect it.
 - `make check` is green (102 passed, 2 skipped). Busy-retry tests yield
   briefly so the core is inside `clock.sleep` before `advance`.
+
+- Codex review session ``01a22850-e53a-7192-a598-b0350106d401`` (round 1).
+  Fixed both P1s: do not cancel a silence-fallback task once it has
+  started speaking; signal hub-reader termination with an event so a full
+  event queue cannot drop the only disconnect notification.
+  Fixed in-scope P2s: retry ``speak`` only after an explicit ``busy`` (do
+  not replay after an acknowledgement timeout); count refused submits
+  toward the hourly cap; bound command sends; register reply futures only
+  when the caller will wait; back off on a normal hub close; exit the CLI
+  if the bridge task fails.
+  Deferred: dispatch playback off the handoff drain / event consumer, and
+  hub-client proxy plus off-loopback redirect rejection (see the
+  carry-forward list).

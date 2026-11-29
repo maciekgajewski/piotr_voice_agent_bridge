@@ -175,20 +175,23 @@ class Bridge:
         self._speak_thread_ids = []
         self._handoff = Handoff(self._loop, self._on_handoff, limit=self._handoff_limit)
         self._backend = self._backend_factory(self._on_reply, self._on_failure)
-        backoff = RECONNECT_INITIAL_S
+        self._reconnect_backoff = RECONNECT_INITIAL_S
         try:
             while not self._closed:
                 try:
                     await self._connect_and_serve()
-                    backoff = RECONNECT_INITIAL_S
                 except asyncio.CancelledError:
                     raise
                 except Exception:
                     if self._closed:
                         break
                     logger.exception("hub session ended; reconnecting")
-                    await self._clock.sleep(backoff)
-                    backoff = min(backoff * 2, RECONNECT_MAX_S)
+                else:
+                    if self._closed:
+                        break
+                    logger.info("hub disconnected; reconnecting")
+                await self._clock.sleep(self._reconnect_backoff)
+                self._reconnect_backoff = min(self._reconnect_backoff * 2, RECONNECT_MAX_S)
         finally:
             await self._shutdown()
 
@@ -221,6 +224,7 @@ class Bridge:
     async def _connect_and_serve(self) -> None:
         client = HubClient(self._hub_url)
         await client.connect()
+        self._reconnect_backoff = RECONNECT_INITIAL_S
         self._client = client
         logger.info("connected to the hub")
         try:
@@ -291,6 +295,7 @@ class Bridge:
         )
         if self._backend is None:
             return
+        self._rate_times.append(now)
         try:
             self._backend.submit(utterance)
         except BackendError:
@@ -298,7 +303,6 @@ class Bridge:
             await self._speak_fallback(utterance, FALLBACK_FAILURE)
             return
         self._remember_submit(text, now)
-        self._rate_times.append(now)
         pending = _Pending(utterance=utterance)
         pending.task = asyncio.create_task(
             self._silence_watch(utterance_id), name=f"fallback-{utterance_id}"
@@ -322,15 +326,16 @@ class Bridge:
     async def _on_handoff(self, item: _ReplyItem | _FailureItem) -> None:
         if self._closed:
             return
-        pending = self._pending.pop(item.utterance_id, None)
+        pending = self._pending.get(item.utterance_id)
         if pending is None:
             logger.info("dropping late or unknown event for %s", item.utterance_id)
             return
-        if pending.task is not None:
-            pending.task.cancel()
         if pending.fallback_spoken:
             logger.info("dropping late event for %s after fallback", item.utterance_id)
             return
+        self._pending.pop(item.utterance_id, None)
+        if pending.task is not None:
+            pending.task.cancel()
         if isinstance(item, _FailureItem):
             logger.info("backend failure %s for %s", item.kind, item.utterance_id)
             await self._speak_fallback(pending.utterance, FALLBACK_FAILURE)
@@ -382,16 +387,27 @@ class Bridge:
             try:
                 self._speak_thread_ids.append(threading.get_ident())
                 command_id = await client.send_command(
-                    "speak", satellite, {"text": text, "listen_after": True}
+                    "speak",
+                    satellite,
+                    {"text": text, "listen_after": True},
+                    expect_reply=True,
                 )
-                reply = await client.wait_reply(command_id, timeout_s=COMMAND_REPLY_TIMEOUT_S)
             except Exception:
                 logger.warning(
-                    "speak to %s failed; will retry if time remains",
+                    "speak to %s failed to send; will retry if time remains",
                     satellite,
                     exc_info=True,
                 )
                 continue
+            try:
+                reply = await client.wait_reply(command_id, timeout_s=COMMAND_REPLY_TIMEOUT_S)
+            except Exception:
+                logger.warning(
+                    "speak to %s acknowledgement not received; not retrying",
+                    satellite,
+                    exc_info=True,
+                )
+                return False
             if reply.get("type") == "ack":
                 return True
             code = None

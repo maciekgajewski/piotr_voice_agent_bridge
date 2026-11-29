@@ -208,6 +208,54 @@ def test_silence_fallback_and_late_reply_not_spoken() -> None:
     run(body())
 
 
+def test_late_reply_does_not_cancel_started_silence_fallback() -> None:
+    async def body() -> None:
+        async with running_bridge() as (_bridge, hub, backend, clock):
+            hub.set_speak_mode("busy_then_ack", busy_times=1)
+            await hub.send_satellite(SAT_A, AREA_A)
+            await hub.send_transcript(
+                satellite=SAT_A, utterance_id="utt-1", text="jaka jest pogoda"
+            )
+            await hub.wait_command("release")
+            backend.server.wait_received(1)
+            clock.advance(FALLBACK_S + 0.1)
+            await hub.wait_n("speak", 1)
+            await asyncio.sleep(0.05)
+            backend.emit_reply("utt-1", "Pada.")
+            await asyncio.sleep(0.05)
+            clock.advance(1.0)
+            speaks = await hub.wait_n("speak", 2)
+            assert [item["data"]["text"] for item in speaks] == [
+                FALLBACK_NO_REPLY,
+                FALLBACK_NO_REPLY,
+            ]
+
+    run(body())
+
+
+def test_speak_ack_timeout_does_not_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def body() -> None:
+        import piotr_voice_agent_bridge.core as core_mod
+        import piotr_voice_agent_bridge.hub_client as hub_mod
+
+        monkeypatch.setattr(core_mod, "COMMAND_REPLY_TIMEOUT_S", 0.2)
+        monkeypatch.setattr(hub_mod, "COMMAND_REPLY_TIMEOUT_S", 0.2)
+        async with running_bridge() as (_bridge, hub, backend, _clock):
+            hub.set_speak_mode("silent")
+            await hub.send_satellite(SAT_A, AREA_A)
+            await hub.send_transcript(
+                satellite=SAT_A, utterance_id="utt-1", text="jaka jest pogoda"
+            )
+            await hub.wait_command("release")
+            backend.server.wait_received(1)
+            backend.emit_reply("utt-1", "Pada.")
+            await hub.wait_n("speak", 1)
+            await asyncio.sleep(0.4)
+            assert len(hub.commands_of("speak")) == 1
+
+    run(body())
+
+
 def test_busy_retry_then_ack() -> None:
     async def body() -> None:
         async with running_bridge() as (_bridge, hub, backend, clock):
