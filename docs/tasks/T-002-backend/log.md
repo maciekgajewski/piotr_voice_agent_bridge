@@ -94,3 +94,10 @@
   - P3: contract tests now close the backend in a ``finally`` / context
     manager even when an assertion fails.
 
+- Codex review (fourth pass):
+  - P2: `close()` called from a callback does not wait for other
+    callback threads (avoids a deadlock); the wait for external callers
+    is bounded.
+  - P3: the history/speaker test uses the harness yielded by `_running()`
+    instead of opening a second one.
+

@@ -28,6 +28,7 @@ the backend.
 """
 
 import threading
+import time
 from collections.abc import Callable
 from typing import Literal, Protocol, assert_never, runtime_checkable
 
@@ -186,8 +187,15 @@ class FakeBackend:
         with self._lock:
             self._closed = True
             self._pending.clear()
-            while self._callback_threads - {me}:
-                self._lock.wait()
+            # A callback that calls close() must not wait for other callbacks,
+            # or two callback-initiated closes can deadlock.
+            if me not in self._callback_threads:
+                deadline = time.monotonic() + 1.0
+                while self._callback_threads:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._lock.wait(timeout=remaining)
             workers, self._workers = self._workers, []
         self.server.gate.shutdown()
         for worker in workers:

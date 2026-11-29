@@ -239,7 +239,7 @@ class BackendContractSuite:
 
     def test_history_and_speaker_reach_the_transport(self) -> None:
         with self._running() as (harness, collected):
-            harness, _collected = self._harness()
+            del collected
             history = (
                 HistoryTurn(role="user", text="Jak jest na dworze?"),
                 HistoryTurn(role="assistant", text="Pada."),
