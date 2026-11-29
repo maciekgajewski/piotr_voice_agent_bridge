@@ -6,20 +6,22 @@ import asyncio
 import logging
 import queue
 import threading
+import unicodedata
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from websockets.exceptions import ConnectionClosed, WebSocketException
+
 from piotr_voice_agent_bridge.backend import Backend, BackendError, FailureKind
 from piotr_voice_agent_bridge.clock import Clock, SystemClock
-from piotr_voice_agent_bridge.config import DEFAULT_HUB_URL
+from piotr_voice_agent_bridge.config import DEFAULT_DEDUPE_WINDOW_S, DEFAULT_HUB_URL
 from piotr_voice_agent_bridge.hub_client import COMMAND_REPLY_TIMEOUT_S, HubClient
 from piotr_voice_agent_bridge.utterance import HistoryTurn, Utterance
 
 logger = logging.getLogger(__name__)
 
-DEDUPE_WINDOW_S = 3.0
 HISTORY_TURNS = 6
 HISTORY_TTL_S = 5 * 60
 FALLBACK_S = 90.0
@@ -30,8 +32,17 @@ RATE_WINDOW_S = 3600.0
 HANDOFF_LIMIT = 32
 RECONNECT_INITIAL_S = 1.0
 RECONNECT_MAX_S = 30.0
+RECONNECT_STABLE_S = 5.0
 FALLBACK_NO_REPLY = "Przepraszam, nie dostałem odpowiedzi."
 FALLBACK_FAILURE = "Nie mogę teraz połączyć się z asystentem."
+
+_HUB_TRANSPORT_ERRORS = (
+    TimeoutError,
+    OSError,
+    ConnectionError,
+    ConnectionClosed,
+    WebSocketException,
+)
 
 BackendFactory = Callable[
     [Callable[[str, str], None], Callable[[str, FailureKind], None]],
@@ -80,6 +91,7 @@ class Handoff:
         self._closed = False
         self._lock = threading.Lock()
         self._drain_task: asyncio.Task[None] | None = None
+        self._item_tasks: set[asyncio.Task[None]] = set()
 
     def close(self) -> None:
         with self._lock:
@@ -89,6 +101,8 @@ class Handoff:
                 self._queue.get_nowait()
             except queue.Empty:
                 break
+        for task in list(self._item_tasks):
+            task.cancel()
 
     def closed(self) -> bool:
         with self._lock:
@@ -123,7 +137,14 @@ class Handoff:
                 return
             if self.closed():
                 continue
-            await self._handler(item)
+            task = self._loop.create_task(self._run_item(item), name="handoff-item")
+            self._item_tasks.add(task)
+            task.add_done_callback(self._item_tasks.discard)
+
+    async def _run_item(self, item: _ReplyItem | _FailureItem) -> None:
+        if self.closed():
+            return
+        await self._handler(item)
 
 
 def _item_id(item: _ReplyItem | _FailureItem) -> str:
@@ -140,11 +161,14 @@ class Bridge:
         backend_factory: BackendFactory,
         clock: Clock | None = None,
         handoff_limit: int = HANDOFF_LIMIT,
+        dedupe_window_s: float = DEFAULT_DEDUPE_WINDOW_S,
     ) -> None:
         self._hub_url = hub_url
         self._backend_factory = backend_factory
         self._clock: Clock = clock or SystemClock()
         self._handoff_limit = handoff_limit
+        self._dedupe_window_s = dedupe_window_s
+        self._connected_at: float | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._loop_thread_id: int | None = None
         self._handoff: Handoff | None = None
@@ -182,7 +206,7 @@ class Bridge:
                     await self._connect_and_serve()
                 except asyncio.CancelledError:
                     raise
-                except Exception:
+                except _HUB_TRANSPORT_ERRORS:
                     if self._closed:
                         break
                     logger.exception("hub session ended; reconnecting")
@@ -190,6 +214,12 @@ class Bridge:
                     if self._closed:
                         break
                     logger.info("hub disconnected; reconnecting")
+                connected_at = self._connected_at
+                if (
+                    connected_at is not None
+                    and self._clock.now - connected_at >= RECONNECT_STABLE_S
+                ):
+                    self._reconnect_backoff = RECONNECT_INITIAL_S
                 await self._clock.sleep(self._reconnect_backoff)
                 self._reconnect_backoff = min(self._reconnect_backoff * 2, RECONNECT_MAX_S)
         finally:
@@ -227,7 +257,7 @@ class Bridge:
             await client.connect()
             if self._closed:
                 return
-            self._reconnect_backoff = RECONNECT_INITIAL_S
+            self._connected_at = self._clock.now
             self._client = client
             logger.info("connected to the hub")
             async for event in client.events():
@@ -275,11 +305,15 @@ class Bridge:
             logger.warning("Satellite[%s] area unknown; released only", satellite)
             return
         now = self._clock.now
-        if self._is_duplicate(text, now):
+        normalized = normalize_utterance_text(text)
+        if not normalized:
+            logger.info("Satellite[%s] empty text; released only", satellite)
+            return
+        if self._is_duplicate(normalized, now):
             logger.info(
                 "Satellite[%s] duplicate text within %.0fs; not submitted",
                 satellite,
-                DEDUPE_WINDOW_S,
+                self._dedupe_window_s,
             )
             return
         if self._rate_limited(now):
@@ -301,10 +335,11 @@ class Bridge:
         try:
             self._backend.submit(utterance)
         except BackendError:
+            self._remember_submit(normalized, now)
             logger.info("backend refused submit for %s; speaking failure fallback", utterance_id)
             await self._speak_fallback(utterance, FALLBACK_FAILURE)
             return
-        self._remember_submit(text, now)
+        self._remember_submit(normalized, now)
         pending = _Pending(utterance=utterance)
         pending.task = asyncio.create_task(
             self._silence_watch(utterance_id), name=f"fallback-{utterance_id}"
@@ -362,7 +397,7 @@ class Bridge:
             return
         try:
             await client.send_command("release", satellite)
-        except Exception:
+        except _HUB_TRANSPORT_ERRORS:
             logger.warning("failed to send release for %s", satellite, exc_info=True)
 
     async def _speak(self, satellite: str, text: str) -> bool:
@@ -397,7 +432,7 @@ class Bridge:
                     {"text": text, "listen_after": True},
                     expect_reply=True,
                 )
-            except Exception:
+            except _HUB_TRANSPORT_ERRORS:
                 logger.warning(
                     "speak to %s failed to send; will retry if time remains",
                     satellite,
@@ -406,7 +441,7 @@ class Bridge:
                 continue
             try:
                 reply = await client.wait_reply(command_id, timeout_s=COMMAND_REPLY_TIMEOUT_S)
-            except Exception:
+            except _HUB_TRANSPORT_ERRORS:
                 logger.warning(
                     "speak to %s acknowledgement not received; not retrying",
                     satellite,
@@ -426,7 +461,7 @@ class Bridge:
         return False
 
     def _is_duplicate(self, text: str, now: float) -> bool:
-        cutoff = now - DEDUPE_WINDOW_S
+        cutoff = now - self._dedupe_window_s
         while self._recent_submits and self._recent_submits[0][1] < cutoff:
             self._recent_submits.popleft()
         return any(stored == text for stored, when in self._recent_submits if when >= cutoff)
@@ -459,13 +494,20 @@ class Bridge:
             self._history[utterance.satellite] = bucket
         bucket.turns.append(HistoryTurn(role="user", text=utterance.text))
         bucket.turns.append(HistoryTurn(role="assistant", text=reply_text))
-        while len(bucket.turns) > HISTORY_TURNS:
+        while len(bucket.turns) > HISTORY_TURNS * 2:
             bucket.turns.popleft()
         bucket.last_turn_at = now
 
     async def _shutdown(self) -> None:
         if not self._closed:
             await self.close()
+
+
+def normalize_utterance_text(text: str) -> str:
+    """Casefold, strip punctuation, and collapse whitespace for dedupe keys."""
+    folded = text.casefold()
+    stripped = "".join(ch for ch in folded if not unicodedata.category(ch).startswith("P"))
+    return " ".join(stripped.split())
 
 
 def _speaker_name(value: object) -> str | None:

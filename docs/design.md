@@ -63,10 +63,13 @@ What the core does:
    30 s timeout cue. The accepted cue is the acknowledgement. Then it calls
    `backend.submit()` with the utterance defined in §2.
 3. **Dedupe:** when several satellites hear the same request, only the first is
-   submitted within 3 s.
-4. **History:** keeps the last 6 turns per satellite, in memory only. They
-   expire 5 minutes after the last turn and are passed in each utterance, so
-   every backend can run fresh and still get the context.
+   submitted within a short configurable window (default 3 s). The comparison
+   is normalised (casefold, strip punctuation, collapse whitespace). Duplicates
+   are still released. A later identical question after the window is submitted.
+4. **History:** keeps the last 6 turns per satellite (6 question-and-answer
+   pairs, 12 messages), in memory only. They expire 5 minutes after the last
+   turn and are passed in each utterance, so every backend can run fresh and
+   still get the context.
 5. **On a reply,** sends `speak` with `listen_after: true`. If the hub says
    `busy`, it retries every 1 s for up to 20 s, then drops the reply and logs
    it.

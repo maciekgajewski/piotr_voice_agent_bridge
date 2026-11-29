@@ -11,6 +11,7 @@ truncated or extended.
 
 from __future__ import annotations
 
+import math
 import os
 import stat
 import tomllib
@@ -22,6 +23,7 @@ from urllib.parse import ParseResult, urlparse
 
 CONFIG_FILENAME = "config.toml"
 DEFAULT_HUB_URL = "ws://127.0.0.1:8750/ws"
+DEFAULT_DEDUPE_WINDOW_S = 3.0
 BackendName = Literal["fake", "grok_webhook", "openclaw"]
 _SECRET_KEYS = frozenset(("GROK_WEBHOOK_KEY", "OPENCLAW_TOKEN"))
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
@@ -76,11 +78,17 @@ class HubSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class BridgeSettings:
+    dedupe_window_s: float = DEFAULT_DEDUPE_WINDOW_S
+
+
+@dataclass(frozen=True, slots=True)
 class AppConfig:
     backend: BackendName
     grok_webhook: GrokWebhookSettings | None = None
     openclaw: OpenclawSettings | None = None
     hub: HubSettings = field(default_factory=lambda: HubSettings(websocket_url=DEFAULT_HUB_URL))
+    bridge: BridgeSettings = field(default_factory=BridgeSettings)
 
 
 def production_config_dir() -> Path:
@@ -139,7 +147,8 @@ def load_config(directory: Path) -> AppConfig:
         openclaw = _parse_openclaw(raw.get("openclaw"), secrets)
 
     hub = _parse_hub(raw.get("hub"))
-    return AppConfig(backend=backend, grok_webhook=grok, openclaw=openclaw, hub=hub)
+    bridge = _parse_bridge(raw.get("bridge"))
+    return AppConfig(backend=backend, grok_webhook=grok, openclaw=openclaw, hub=hub, bridge=bridge)
 
 
 def _read_config_text(path: Path) -> str:
@@ -244,10 +253,25 @@ def _parse_hub(section: object) -> HubSettings:
     raw_url = section.get("websocket_url", DEFAULT_HUB_URL)
     if not isinstance(raw_url, str) or not raw_url:
         raise ConfigError("hub.websocket_url must be a non-empty string")
-    return HubSettings(websocket_url=_parse_hub_url(raw_url))
+    return HubSettings(websocket_url=validate_hub_url(raw_url))
 
 
-def _parse_hub_url(url: str) -> str:
+def _parse_bridge(section: object) -> BridgeSettings:
+    if section is None:
+        return BridgeSettings()
+    if not isinstance(section, dict):
+        raise ConfigError("bridge settings must be a table")
+    raw = section.get("dedupe_window_s", DEFAULT_DEDUPE_WINDOW_S)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ConfigError("bridge.dedupe_window_s must be a positive number")
+    value = float(raw)
+    if not math.isfinite(value) or value <= 0:
+        raise ConfigError("bridge.dedupe_window_s must be a positive number")
+    return BridgeSettings(dedupe_window_s=value)
+
+
+def validate_hub_url(url: str) -> str:
+    """Return ``url`` if it is a loopback ``ws``/``wss`` URL, else raise ConfigError."""
     if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 0x7F for ch in url):
         raise ConfigError("hub.websocket_url contains whitespace or control characters")
     try:

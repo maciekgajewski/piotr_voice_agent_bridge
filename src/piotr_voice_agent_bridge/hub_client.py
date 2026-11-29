@@ -13,9 +13,7 @@ from urllib.parse import urlparse
 from websockets.asyncio.client import connect as ws_connect
 from websockets.exceptions import ConnectionClosed
 
-from piotr_voice_agent_bridge.config import ConfigError
-
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
+from piotr_voice_agent_bridge.config import _LOOPBACK_HOSTS, ConfigError, validate_hub_url
 
 logger = logging.getLogger(__name__)
 
@@ -24,25 +22,6 @@ COMMAND_REPLY_TIMEOUT_S = 5.0
 SEND_TIMEOUT_S = 5.0
 MAX_COMMAND_ID_CHARS = 128
 EVENT_QUEUE_SIZE = 256
-
-
-def validate_hub_url(url: str) -> str:
-    """Return ``url`` if it is a loopback ``ws``/``wss`` URL, else raise ConfigError."""
-    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 0x7F for ch in url):
-        raise ConfigError("hub.websocket_url contains whitespace or control characters")
-    try:
-        parsed = urlparse(url)
-        _ = parsed.port
-        hostname = parsed.hostname
-    except ValueError:
-        raise ConfigError("hub.websocket_url is not a valid URL") from None
-    if parsed.username is not None or parsed.password is not None:
-        raise ConfigError("hub.websocket_url must not include userinfo")
-    if parsed.scheme not in {"ws", "wss"} or hostname not in _LOOPBACK_HOSTS:
-        raise ConfigError("hub.websocket_url must be a loopback ws or wss URL")
-    if not parsed.path:
-        raise ConfigError("hub.websocket_url must include a path")
-    return url
 
 
 class HubClient:

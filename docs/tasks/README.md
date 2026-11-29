@@ -28,12 +28,9 @@ agent, and store the credential). They are not tasks in this repo.
   - a full handoff drops the event and logs it without blocking;
   - callbacks after close() are ignored;
   - a reply that races with close is not spoken.
-- Later: the handoff drain currently awaits playback (including busy
-  retries) before the next backend callback, so a queued reply for another
-  satellite can sit past its 90 s silence deadline. Dispatch playback
-  separately. The same applies to a synchronous ``BackendError`` fallback
-  on the hub event consumer, which can delay ``release`` for other
-  satellites.
+- Later: a synchronous ``BackendError`` fallback still runs on the hub
+  event consumer, which can delay ``release`` for other satellites.
+  Dispatch that fallback separately.
 - Later: the production ``speak`` path records thread ids in an unbounded
   list used only by a test; observe the thread in the test instead. The
   CLI should send logs to stdout to match the logging contract.

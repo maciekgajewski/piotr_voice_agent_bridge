@@ -13,7 +13,8 @@ guards in `docs/design.md` §3.
 - On `transcript_final`, send `release` at once, build the `Utterance`, and
   `submit` it.
 - Speak a reply with `listen_after: true`.
-- Dedupe (same text, 3 s), 6-turn history per satellite with 5-minute expiry,
+- Dedupe (normalised text, configurable window, default 3 s), history of
+  6 question-and-answer pairs per satellite with 5-minute expiry,
   90 s silence fallback, immediate failure fallback, busy retry (1 s, up to
   20 s), 30 submits/hour.
 - Thread-safe marshalling wrapper and `close()` behaviour from T-002

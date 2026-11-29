@@ -201,13 +201,6 @@ class BackendContractSuite:
             harness.server.gate.shutdown()
             harness.backend.close()
 
-    def test_submit_returns_before_reply(self) -> None:
-        with self._running() as (harness, collected):
-            run_submit(harness.backend, sample_utterance())
-            harness.server.raise_worker_errors()
-            assert collected.replies == []
-            assert collected.failures == []
-
     def test_submit_returns_before_gate_opens(self) -> None:
         with self._running() as (harness, collected):
             run_submit(harness.backend, sample_utterance())

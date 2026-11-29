@@ -50,3 +50,48 @@
   the reader fails; recheck the busy-retry deadline after sleeping.
   Deferred playback dispatch (already listed) and the two P3s (test
   thread-id list, CLI logs to stdout). No third review round.
+
+- Manager review of PR #3 at ``0fee445``: CHANGES REQUESTED. Implemented
+  the blockers, the further rulings, and the nits. Rulings (b), (c) and
+  (d) were already as required; dedupe still uses a short window, first
+  wins, duplicates are released, and a later identical question goes
+  through.
+
+  Blocker 1: dedupe now normalises with casefold, punctuation stripped
+  and whitespace collapsed, and the window is ``bridge.dedupe_window_s``
+  (default 3 s) instead of a core constant.
+
+  Blocker 2: ``test_callbacks_after_close_are_ignored`` now invokes the
+  captured core callback from a ``threading.Thread`` after ``close()``.
+  ``test_reply_racing_with_close_is_not_spoken`` emits from a worker
+  thread and pauses after the handoff closed-check so ``close()`` can
+  run in the race window.
+
+  Blocker 3: ``test_busy_for_twenty_seconds_drops_reply`` asserts the
+  give-up warning and that a later clock advance sends no further speak.
+  ``test_speak_ack_timeout_does_not_retry`` advances the injected clock
+  past a retry interval before asserting.
+
+  Mutation checks (temporary core edits, then restored; all failed as
+  required):
+  - After-close and close-race: making ``Bridge.close()`` a no-op caused
+    both tests to fail because ``Pada.`` was spoken.
+  - Busy 20 s: removing the give-up deadline caused the test to fail on
+    the missing "giving up speak" warning.
+  - Ack timeout: changing the timeout path to ``continue`` caused the
+    test to fail (a second speak after the clock advance).
+
+  Rulings: history keeps 6 question-and-answer pairs (12 messages);
+  design.md wording updated. Each handoff item runs as its own task so
+  satellite B cannot hear the 90 s fallback because A is busy-retrying;
+  the remaining carry-forward is only the synchronous ``BackendError``
+  fallback on the event consumer.
+
+  Nits: a single ``validate_hub_url`` in config; a refused submit
+  records the dedupe entry; reconnect backoff resets only after the
+  connection has been up for 5 s; ``except Exception`` in the core is
+  narrowed to hub transport errors; the weaker
+  ``test_submit_returns_before_reply`` was dropped; the reconnect test
+  waits for ``clock.sleep`` before advancing. No safe T-002 FakeBackend
+  bookkeeping trim was obvious without adding more, so that was left
+  alone.

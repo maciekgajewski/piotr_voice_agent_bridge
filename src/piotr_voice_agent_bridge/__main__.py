@@ -36,6 +36,7 @@ def main(argv: list[str] | None = None) -> None:
             backend_factory=lambda on_reply, on_failure: build_backend(
                 config, on_reply, on_failure
             ),
+            dedupe_window_s=config.bridge.dedupe_window_s,
         )
         task = asyncio.create_task(bridge.run(), name="bridge")
         loop = asyncio.get_running_loop()
