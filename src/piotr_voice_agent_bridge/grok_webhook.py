@@ -1,0 +1,366 @@
+"""Grok Bot webhook backend and the loopback ``/reply`` endpoint."""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+from piotr_voice_agent_bridge.backend import (
+    BackendError,
+    BackendRefused,
+    FailureCallback,
+    FailureKind,
+    ReplyCallback,
+)
+from piotr_voice_agent_bridge.config import Secret
+from piotr_voice_agent_bridge.utterance import HistoryTurn, Utterance
+
+logger = logging.getLogger(__name__)
+
+REPLY_HOST = "127.0.0.1"
+REPLY_PORT = 8752
+WEBHOOK_TIMEOUT_S = 5.0
+PENDING_LIMIT = 32
+_MAX_REPLY_BODY = 65536
+
+
+def utterance_payload(utterance: Utterance) -> dict[str, Any]:
+    """JSON object posted to the webhook (design.md §2 / §7 text fields)."""
+    return {
+        "utterance_id": utterance.utterance_id,
+        "satellite": utterance.satellite,
+        "area": utterance.area,
+        "text": utterance.text,
+        "speaker": utterance.speaker,
+        "follow_up": utterance.follow_up,
+        "history": [{"role": turn.role, "text": turn.text} for turn in utterance.history],
+    }
+
+
+def payload_to_utterance(payload: object) -> Utterance:
+    """Rebuild an utterance from a webhook JSON object. Raises ValueError."""
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be an object")
+    history_raw = payload.get("history")
+    if not isinstance(history_raw, list):
+        raise ValueError("history must be a list")
+    history: list[HistoryTurn] = []
+    for item in history_raw:
+        if not isinstance(item, dict):
+            raise ValueError("history turn must be an object")
+        role = item.get("role")
+        text = item.get("text")
+        if not isinstance(role, str) or not isinstance(text, str):
+            raise ValueError("history turn is missing role or text")
+        history.append(HistoryTurn(role=role, text=text))  # type: ignore[arg-type]
+    utterance_id = payload.get("utterance_id")
+    satellite = payload.get("satellite")
+    area = payload.get("area")
+    text = payload.get("text")
+    speaker = payload.get("speaker")
+    follow_up = payload.get("follow_up")
+    if not isinstance(utterance_id, str) or not isinstance(satellite, str):
+        raise ValueError("utterance is missing required string fields")
+    if not isinstance(area, str) or not isinstance(text, str):
+        raise ValueError("utterance is missing required string fields")
+    if speaker is not None and not isinstance(speaker, str):
+        raise ValueError("speaker must be a string or null")
+    if not isinstance(follow_up, bool):
+        raise ValueError("follow_up must be a boolean")
+    return Utterance(
+        utterance_id=utterance_id,
+        satellite=satellite,
+        area=area,
+        text=text,
+        speaker=speaker,
+        follow_up=follow_up,
+        history=tuple(history),
+    )
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse to follow redirects so the Bearer key never leaves the target."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: object,
+        code: int,
+        msg: str,
+        headers: object,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        del req, fp, code, msg, headers, newurl
+        return None
+
+
+def post_webhook(
+    url: str,
+    payload: dict[str, Any],
+    api_key: Secret,
+    timeout_s: float,
+) -> int:
+    """POST ``payload`` and return the HTTP status.
+
+    Does not follow redirects and does not honour proxy environment variables.
+    Raises ``TimeoutError`` on a deadline, and ``OSError`` when the host
+    cannot be reached. Never includes the key in raised messages.
+    """
+    body = json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "Accept": "application/json",
+            "Authorization": f"Bearer {api_key.get_secret_value()}",
+            "Content-Type": "application/json",
+        },
+    )
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoRedirect(),
+    )
+    try:
+        with opener.open(request, timeout=timeout_s) as response:
+            status = int(response.status)
+            response.read()
+            return status
+    except urllib.error.HTTPError as exc:
+        try:
+            exc.read()
+        except OSError:
+            pass
+        return int(exc.code)
+    except TimeoutError:
+        raise
+    except urllib.error.URLError as exc:
+        reason = exc.reason
+        if isinstance(reason, TimeoutError) or (
+            isinstance(reason, OSError) and reason.args and "timed out" in str(reason).lower()
+        ):
+            raise TimeoutError("webhook POST timed out") from None
+        raise OSError("webhook is unreachable") from None
+    except OSError as exc:
+        if "timed out" in str(exc).lower():
+            raise TimeoutError("webhook POST timed out") from None
+        raise OSError("webhook is unreachable") from None
+
+
+class _ReplyHandler(BaseHTTPRequestHandler):
+    server: ReplyServer  # type: ignore[assignment]
+
+    def log_message(self, format: str, *args: object) -> None:
+        del format, args
+
+    def do_POST(self) -> None:  # noqa: N802
+        if self.path != "/reply":
+            self._send(404)
+            return
+        length_header = self.headers.get("Content-Length", "0")
+        try:
+            length = int(length_header)
+        except ValueError:
+            self._send(400)
+            return
+        if length < 0 or length > _MAX_REPLY_BODY:
+            self._send(413)
+            return
+        raw = self.rfile.read(length)
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._send(400)
+            return
+        if not isinstance(payload, dict):
+            self._send(400)
+            return
+        utterance_id = payload.get("utterance_id")
+        text = payload.get("text")
+        if not isinstance(utterance_id, str) or not utterance_id:
+            self._send(400)
+            return
+        if not isinstance(text, str) or not text:
+            self._send(400)
+            return
+        accepted = self.server.on_reply_post(utterance_id, text)
+        self._send(200 if accepted else 503)
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._send(405)
+
+    def _send(self, status: int) -> None:
+        body = b"{}"
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if status != 405:
+            self.wfile.write(body)
+
+
+class ReplyServer(ThreadingHTTPServer):
+    """Loopback-only HTTP server for ``POST /reply``."""
+
+    def __init__(
+        self,
+        on_reply_post: Callable[[str, str], bool],
+        *,
+        host: str = REPLY_HOST,
+        port: int = REPLY_PORT,
+    ) -> None:
+        if host != REPLY_HOST:
+            raise ValueError("reply endpoint must bind 127.0.0.1")
+        self.on_reply_post = on_reply_post
+        super().__init__((host, port), _ReplyHandler)
+        self.timeout = 0.5
+
+    @property
+    def bind_address(self) -> tuple[str, int]:
+        host, port = self.server_address[:2]
+        return str(host), int(port)
+
+    def start(self) -> None:
+        thread = threading.Thread(target=self.serve_forever, name="grok-reply", daemon=True)
+        self._thread = thread
+        thread.start()
+
+    def stop(self) -> None:
+        self.shutdown()
+        self.server_close()
+        thread = getattr(self, "_thread", None)
+        if thread is not None:
+            thread.join(timeout=1.0)
+
+
+class GrokWebhookBackend:
+    """POST utterances to the Grok webhook; receive replies on ``/reply``."""
+
+    def __init__(
+        self,
+        on_reply: ReplyCallback,
+        on_failure: FailureCallback,
+        *,
+        webhook_url: str,
+        api_key: Secret,
+        reply_host: str = REPLY_HOST,
+        reply_port: int = REPLY_PORT,
+        timeout_s: float = WEBHOOK_TIMEOUT_S,
+        pending_limit: int = PENDING_LIMIT,
+    ) -> None:
+        self._on_reply = on_reply
+        self._on_failure = on_failure
+        self._webhook_url = webhook_url
+        self._api_key = api_key
+        self._timeout_s = timeout_s
+        self.pending_limit = pending_limit
+        self._lock = threading.Lock()
+        self._closed = False
+        self._close_returned = False
+        self._in_transit: set[str] = set()
+        self._pending: set[str] = set()
+        self._workers: list[threading.Thread] = []
+        self._reply_server = ReplyServer(self._on_reply_post, host=reply_host, port=reply_port)
+        self._reply_server.start()
+        host, port = self._reply_server.bind_address
+        self.reply_url = f"http://{host}:{port}/reply"
+
+    @property
+    def reply_address(self) -> tuple[str, int]:
+        return self._reply_server.bind_address
+
+    def submit(self, utterance: Utterance) -> None:
+        with self._lock:
+            if self._closed:
+                raise BackendError("backend is closed")
+            self._workers = [worker for worker in self._workers if worker.is_alive()]
+            occupied = len(self._in_transit) + len(self._pending)
+            if (
+                utterance.utterance_id in self._in_transit
+                or utterance.utterance_id in self._pending
+            ):
+                raise BackendRefused("duplicate utterance id is already outstanding")
+            if occupied >= self.pending_limit:
+                raise BackendRefused("grok webhook pending queue is full")
+            self._in_transit.add(utterance.utterance_id)
+            worker = threading.Thread(
+                target=self._post,
+                args=(utterance,),
+                daemon=True,
+                name=f"grok-webhook-{utterance.utterance_id}",
+            )
+            self._workers.append(worker)
+            worker.start()
+
+    def _post(self, utterance: Utterance) -> None:
+        failure: FailureKind | None = None
+        accepted = False
+        try:
+            status = post_webhook(
+                self._webhook_url,
+                utterance_payload(utterance),
+                self._api_key,
+                self._timeout_s,
+            )
+        except TimeoutError:
+            failure = "timeout"
+        except OSError:
+            failure = "unreachable"
+        else:
+            if status == 200:
+                accepted = True
+            else:
+                failure = "refused"
+                logger.info("webhook refused %s with HTTP %s", utterance.utterance_id, status)
+        with self._lock:
+            self._in_transit.discard(utterance.utterance_id)
+            if self._closed or self._close_returned:
+                return
+            if accepted:
+                self._pending.add(utterance.utterance_id)
+                return
+        if failure is not None:
+            self._invoke(self._on_failure, utterance.utterance_id, failure)
+
+    def _on_reply_post(self, utterance_id: str, text: str) -> bool:
+        """Handle an inbound ``/reply``. Return False if the backend is closed."""
+        with self._lock:
+            if self._closed or self._close_returned:
+                return False
+            self._pending.discard(utterance_id)
+        logger.info("webhook reply for %s", utterance_id)
+        self._invoke(self._on_reply, utterance_id, text)
+        return True
+
+    def _emit_failure_for_test(self, utterance_id: str, kind: FailureKind) -> None:
+        """Test hook used by the contract suite after a successful POST."""
+        with self._lock:
+            if self._closed or self._close_returned or utterance_id not in self._pending:
+                return
+            self._pending.discard(utterance_id)
+        self._invoke(self._on_failure, utterance_id, kind)
+
+    def _invoke(self, callback: Callable[..., None], *args: object) -> None:
+        with self._lock:
+            if self._close_returned:
+                return
+        callback(*args)
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._close_returned = True
+            self._in_transit.clear()
+            self._pending.clear()
+            workers, self._workers = self._workers, []
+        self._reply_server.stop()
+        me = threading.current_thread()
+        for worker in workers:
+            if worker is not me:
+                worker.join(timeout=self._timeout_s + 1.0)

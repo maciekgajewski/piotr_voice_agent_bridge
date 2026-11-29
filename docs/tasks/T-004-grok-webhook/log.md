@@ -1,0 +1,39 @@
+# T-004 log
+
+- Planned the Grok webhook backend and the loopback `/reply` endpoint.
+  Interpretations (flag if a later design change is needed):
+  - The webhook payload is the utterance text fields from design.md §2 / §7
+    (`utterance_id`, `satellite`, `area`, `text`, `speaker`, `follow_up`,
+    `history`).
+  - A non-200 webhook response (including an unfollowed 3xx) is `refused`;
+    a connection error is `unreachable`; a POST that exceeds the deadline
+    is `timeout`.
+  - The webhook POST deadline is a fixed 5 s and starts when `submit`
+    begins, because a 200 only means the run started. The 85 s figure in
+    the design is for the openclaw adapter, which waits for the reply in
+    the HTTP response.
+  - `/reply` accepts a JSON body `{utterance_id, text}` even without a
+    particular `Content-Type`, so a simple `curl -d` works. It binds
+    `127.0.0.1` only; tests use an ephemeral port.
+  - `grok_webhook.webhook_url` may be loopback `http` or `https` so tests
+    can point at a fake server; any non-loopback URL must still be HTTPS.
+
+- Implemented ``GrokWebhookBackend`` and ``POST /reply`` on ``127.0.0.1``.
+  Production binds port 8752; tests use an ephemeral port. ``submit``
+  returns quickly and POSTs the utterance JSON with a Bearer key on a
+  worker thread. The client uses an empty proxy handler and does not
+  follow redirects. The POST deadline is 5 s and starts at ``submit``.
+  ``build_backend`` constructs this backend from config; tests may pass
+  ``grok_reply_port=0``. Loopback ``http`` webhook URLs are allowed for
+  the fake server. The drafted routine prompt is in
+  ``docs/grok-webhook-routine.md``.
+
+  ``make check``: 137 passed, 3 skipped.
+
+  Mutation checks (temporary edits to ``grok_webhook.py``, then restored):
+  - Delete the ``Authorization`` header:
+    ``test_webhook_sends_bearer_and_utterance_fields`` fails.
+  - Treat every webhook status as 200:
+    ``test_non_200_is_refused_via_on_failure`` fails.
+  - Drop ``_NoRedirect`` so urllib follows a 302:
+    ``test_redirect_is_not_followed`` fails.

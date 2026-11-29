@@ -83,14 +83,8 @@ def test_build_backend_selects_fake() -> None:
     assert collected.replies == [("utt-1", "Tak.")]
 
 
-def test_build_backend_grok_and_openclaw_are_deferred() -> None:
+def test_build_backend_openclaw_is_deferred() -> None:
     on_reply, on_failure, _collected = collect_events()
-    try:
-        build_backend(AppConfig(backend="grok_webhook"), on_reply, on_failure)
-    except NotImplementedError:
-        pass
-    else:
-        raise AssertionError("grok_webhook must be deferred")
     try:
         build_backend(AppConfig(backend="openclaw"), on_reply, on_failure)
     except NotImplementedError:

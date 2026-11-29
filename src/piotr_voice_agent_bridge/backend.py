@@ -349,12 +349,30 @@ def build_backend(
     config: AppConfig,
     on_reply: ReplyCallback,
     on_failure: FailureCallback,
+    *,
+    grok_reply_port: int | None = None,
 ) -> Backend:
-    """Build the backend named in config. Only FakeBackend is implemented in T-002."""
+    """Build the backend named in config.
+
+    ``grok_reply_port`` defaults to 8752. Tests pass 0 to bind an ephemeral
+    loopback port. The openclaw adapter is not implemented yet.
+    """
     if config.backend == "fake":
         return FakeBackend(on_reply, on_failure)
     if config.backend == "grok_webhook":
-        raise NotImplementedError("backend 'grok_webhook' is not implemented yet")
+        # Imported here to avoid a cycle: grok_webhook imports BackendError.
+        from piotr_voice_agent_bridge.grok_webhook import REPLY_PORT, GrokWebhookBackend
+
+        settings = config.grok_webhook
+        if settings is None:
+            raise BackendError("grok_webhook settings are required")
+        return GrokWebhookBackend(
+            on_reply,
+            on_failure,
+            webhook_url=settings.webhook_url,
+            api_key=settings.api_key,
+            reply_port=grok_reply_port if grok_reply_port is not None else REPLY_PORT,
+        )
     if config.backend == "openclaw":
         raise NotImplementedError("backend 'openclaw' is not implemented yet")
     assert_never(config.backend)

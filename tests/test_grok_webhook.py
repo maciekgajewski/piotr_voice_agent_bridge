@@ -1,0 +1,351 @@
+"""Grok webhook backend: contract suite and /reply, auth, timeout tests."""
+
+from __future__ import annotations
+
+import json
+import logging
+import socket
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import pytest
+from contract_suite import (
+    BackendContractSuite,
+    BackendHarness,
+    collect_events,
+    sample_utterance,
+)
+from fake_webhook import FakeWebhookServer
+
+from piotr_voice_agent_bridge.backend import (
+    BackendError,
+    FailureCallback,
+    ReplyCallback,
+    build_backend,
+)
+from piotr_voice_agent_bridge.config import AppConfig, GrokWebhookSettings, Secret
+from piotr_voice_agent_bridge.grok_webhook import (
+    REPLY_HOST,
+    REPLY_PORT,
+    WEBHOOK_TIMEOUT_S,
+    GrokWebhookBackend,
+    utterance_payload,
+)
+
+
+def _post_reply(url: str, utterance_id: str, text: str) -> int:
+    body = json.dumps({"utterance_id": utterance_id, "text": text}).encode("utf-8")
+    request = urllib.request.Request(
+        url, data=body, method="POST", headers={"Content-Type": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=1.0) as response:
+            return int(response.status)
+    except urllib.error.HTTPError as exc:
+        return int(exc.code)
+    except OSError:
+        return -1
+
+
+def _make_backend(
+    on_reply: ReplyCallback,
+    on_failure: FailureCallback,
+    webhook_url: str,
+    *,
+    api_key: Secret | None = None,
+    timeout_s: float = WEBHOOK_TIMEOUT_S,
+    pending_limit: int = 32,
+) -> GrokWebhookBackend:
+    return GrokWebhookBackend(
+        on_reply,
+        on_failure,
+        webhook_url=webhook_url,
+        api_key=api_key or Secret("test-webhook-key"),
+        reply_host=REPLY_HOST,
+        reply_port=0,
+        timeout_s=timeout_s,
+        pending_limit=pending_limit,
+    )
+
+
+class TestGrokWebhookContract(BackendContractSuite):
+    __test__ = True
+
+    def make_harness(
+        self,
+        on_reply: ReplyCallback,
+        on_failure: FailureCallback,
+        reply_text: str,
+        *,
+        pending_limit: int = 32,
+    ) -> BackendHarness:
+        del reply_text
+        server = FakeWebhookServer(gate_open=False)
+        backend = _make_backend(on_reply, on_failure, server.url, pending_limit=pending_limit)
+
+        def emit_reply(utterance_id: str, text: str) -> None:
+            _post_reply(backend.reply_url, utterance_id, text)
+
+        return BackendHarness(
+            backend=backend,
+            server=server,
+            emit_reply=emit_reply,
+            emit_failure=backend._emit_failure_for_test,
+            arm_transport_error=server.arm_error,
+        )
+
+
+def test_webhook_sends_bearer_and_utterance_fields() -> None:
+    on_reply, on_failure, collected = collect_events()
+    server = FakeWebhookServer(gate_open=True)
+    backend = _make_backend(on_reply, on_failure, server.url)
+    try:
+        utterance = sample_utterance()
+        backend.submit(utterance)
+        server.wait_received(1)
+        assert server.received[0] == utterance
+        assert server.last_authorization == "Bearer test-webhook-key"
+        assert collected.failures == []
+    finally:
+        backend.close()
+        server.close()
+
+
+def test_non_200_is_refused_via_on_failure() -> None:
+    on_reply, on_failure, collected = collect_events()
+    server = FakeWebhookServer(gate_open=True)
+    server.fixed_status = 503
+    backend = _make_backend(on_reply, on_failure, server.url)
+    try:
+        backend.submit(sample_utterance("utt-refused"))
+        collected.wait_failures(1)
+        assert collected.failures == [("utt-refused", "refused")]
+        assert collected.replies == []
+    finally:
+        backend.close()
+        server.close()
+
+
+def test_webhook_timeout_is_reported() -> None:
+    on_reply, on_failure, collected = collect_events()
+    server = FakeWebhookServer(gate_open=False, gate_timeout_s=5.0)
+    backend = _make_backend(on_reply, on_failure, server.url, timeout_s=0.2)
+    try:
+        backend.submit(sample_utterance("utt-timeout"))
+        collected.wait_failures(1, timeout_s=2.0)
+        assert collected.failures == [("utt-timeout", "timeout")]
+        assert collected.replies == []
+        assert server.received == []
+    finally:
+        backend.close()
+        server.close()
+
+
+def test_reply_correlates_by_utterance_id() -> None:
+    on_reply, on_failure, collected = collect_events()
+    server = FakeWebhookServer(gate_open=True)
+    backend = _make_backend(on_reply, on_failure, server.url)
+    try:
+        backend.submit(sample_utterance("utt-1", text="Pierwsza."))
+        backend.submit(sample_utterance("utt-2", text="Druga."))
+        server.wait_received(2)
+        status = _post_reply(backend.reply_url, "utt-2", "Druga odpowiedź.")
+        assert status == 200
+        collected.wait_replies(1)
+        assert collected.replies == [("utt-2", "Druga odpowiedź.")]
+        status = _post_reply(backend.reply_url, "utt-1", "Tak.")
+        assert status == 200
+        collected.wait_replies(2)
+        assert collected.replies == [("utt-2", "Druga odpowiedź."), ("utt-1", "Tak.")]
+    finally:
+        backend.close()
+        server.close()
+
+
+def test_reply_binds_127_0_0_1_only() -> None:
+    on_reply, on_failure, _collected = collect_events()
+    server = FakeWebhookServer(gate_open=True)
+    backend = _make_backend(on_reply, on_failure, server.url)
+    try:
+        host, port = backend.reply_address
+        assert host == "127.0.0.1"
+        assert port != 0
+        with socket.create_connection(("127.0.0.1", port), timeout=1.0):
+            pass
+    finally:
+        backend.close()
+        server.close()
+    assert REPLY_HOST == "127.0.0.1"
+    assert REPLY_PORT == 8752
+
+
+def test_reply_rejects_malformed_bodies() -> None:
+    on_reply, on_failure, collected = collect_events()
+    server = FakeWebhookServer(gate_open=True)
+    backend = _make_backend(on_reply, on_failure, server.url)
+    try:
+
+        def post_raw(raw: bytes) -> int:
+            request = urllib.request.Request(backend.reply_url, data=raw, method="POST")
+            try:
+                with urllib.request.urlopen(request, timeout=1.0) as response:
+                    return int(response.status)
+            except urllib.error.HTTPError as exc:
+                return int(exc.code)
+
+        assert post_raw(b"not-json") == 400
+        assert post_raw(b'{"text": "Tak."}') == 400
+        assert post_raw(b'{"utterance_id": "utt-1"}') == 400
+        assert post_raw(b'{"utterance_id": "utt-1", "text": ""}') == 400
+        get = urllib.request.Request(backend.reply_url, method="GET")
+        try:
+            with urllib.request.urlopen(get, timeout=1.0):
+                raise AssertionError("GET /reply must not succeed")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 405
+        collected.wait_quiet()
+        assert collected.replies == []
+    finally:
+        backend.close()
+        server.close()
+
+
+def test_secret_is_not_logged(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    on_reply, on_failure, collected = collect_events()
+    server = FakeWebhookServer(gate_open=True)
+    secret = Secret("super-secret-webhook-key")
+    backend = _make_backend(on_reply, on_failure, server.url, api_key=secret)
+    try:
+        backend.submit(sample_utterance())
+        server.wait_received(1)
+        _post_reply(backend.reply_url, "utt-1", "Tak.")
+        collected.wait_replies(1)
+    finally:
+        backend.close()
+        server.close()
+    text = caplog.text
+    assert "super-secret-webhook-key" not in text
+    assert "super-secret-webhook-key" not in str(secret)
+    assert "super-secret-webhook-key" not in repr(secret)
+
+
+def test_proxy_env_is_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+    on_reply, on_failure, collected = collect_events()
+    server = FakeWebhookServer(gate_open=True)
+    # A proxy that would swallow the request if honouring env vars.
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:1")
+    monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:1")
+    backend = _make_backend(on_reply, on_failure, server.url)
+    try:
+        backend.submit(sample_utterance())
+        server.wait_received(1)
+        assert collected.failures == []
+        assert server.last_authorization == "Bearer test-webhook-key"
+    finally:
+        backend.close()
+        server.close()
+
+
+def test_redirect_is_not_followed() -> None:
+    reached = threading.Event()
+
+    class Sink(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+        def handle(self) -> None:
+            # Any method (urllib may turn a followed POST 302 into GET).
+            reached.set()
+            super().handle()
+
+        def do_POST(self) -> None:  # noqa: N802
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    sink = HTTPServer(("127.0.0.1", 0), Sink)
+    sink_thread = threading.Thread(target=sink.serve_forever, daemon=True)
+    sink_thread.start()
+    sink_host, sink_port = sink.server_address[:2]
+    sink_url = f"http://{sink_host}:{int(sink_port)}/stolen"
+    on_reply, on_failure, collected = collect_events()
+    server = FakeWebhookServer(gate_open=True)
+    server.redirect_target = sink_url
+    backend = _make_backend(on_reply, on_failure, server.url)
+    try:
+        backend.submit(sample_utterance("utt-redirect"))
+        collected.wait_failures(1)
+        assert collected.failures == [("utt-redirect", "refused")]
+        time.sleep(0.1)
+        assert not reached.is_set()
+    finally:
+        backend.close()
+        server.close()
+        sink.shutdown()
+        sink.server_close()
+        sink_thread.join(timeout=1.0)
+
+
+def test_build_backend_selects_grok_webhook() -> None:
+    on_reply, on_failure, collected = collect_events()
+    server = FakeWebhookServer(gate_open=True)
+    config = AppConfig(
+        backend="grok_webhook",
+        grok_webhook=GrokWebhookSettings(
+            webhook_url=server.url, api_key=Secret("test-webhook-key")
+        ),
+    )
+    backend = build_backend(config, on_reply, on_failure, grok_reply_port=0)
+    try:
+        assert isinstance(backend, GrokWebhookBackend)
+        host, port = backend.reply_address
+        assert host == "127.0.0.1"
+        assert port > 0
+        backend.submit(sample_utterance())
+        server.wait_received(1)
+        assert collected.failures == []
+    finally:
+        backend.close()
+        server.close()
+
+
+def test_utterance_payload_has_section_two_fields() -> None:
+    utterance = sample_utterance()
+    payload = utterance_payload(utterance)
+    assert payload == {
+        "utterance_id": "utt-1",
+        "satellite": "kitchen",
+        "area": "kitchen",
+        "text": "Cześć.",
+        "speaker": "Piotr",
+        "follow_up": False,
+        "history": [{"role": "user", "text": "Poprzednia tura."}],
+    }
+
+
+def test_submit_after_close_raises() -> None:
+    on_reply, on_failure, _collected = collect_events()
+    server = FakeWebhookServer(gate_open=True)
+    backend = _make_backend(on_reply, on_failure, server.url)
+    try:
+        backend.close()
+        try:
+            backend.submit(sample_utterance())
+        except BackendError:
+            pass
+        else:
+            raise AssertionError("submit after close must raise BackendError")
+    finally:
+        server.close()

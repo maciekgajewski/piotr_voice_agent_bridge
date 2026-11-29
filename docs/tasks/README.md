@@ -7,8 +7,8 @@ Priority is the table order. Status is `planned`, `in progress`, `blocked` or
 |---|---|---|
 | [T-001](T-001-skeleton/) | Repo skeleton: AGENTS.md, `make check`, CI | done |
 | [T-002](T-002-backend/) | Backend interface, config selection, FakeBackend, contract tests | done |
-| [T-003](T-003-bridge-core/) | Bridge core against a fake hub and the FakeBackend (see carry-forwards) | in progress |
-| T-004 | Grok webhook backend and the `/reply` endpoint (fake HTTP) | planned |
+| [T-003](T-003-bridge-core/) | Bridge core against a fake hub and the FakeBackend (see carry-forwards) | done |
+| [T-004](T-004-grok-webhook/) | Grok webhook backend and the `/reply` endpoint (fake HTTP) | in progress |
 | T-005 | Grok dry-run gate (waits for M-1/M-2; stop if the median is over 45 s) | planned |
 | T-006 | openclaw adapter, tested only against a fake server and the FakeBackend contract suite | planned |
 | T-007 | openclaw dry run (waits for M-3) | planned |

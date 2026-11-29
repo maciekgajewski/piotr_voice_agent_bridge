@@ -90,6 +90,18 @@ webhook_url = "http://example.invalid/webhook"
         load_config(tmp_path)
 
 
+def test_grok_url_may_be_loopback_http(tmp_path: Path) -> None:
+    toml = """backend = "grok_webhook"
+
+[grok_webhook]
+webhook_url = "http://127.0.0.1:9/webhook"
+"""
+    _write_dir(tmp_path, toml, "GROK_WEBHOOK_KEY=secret-value\n")
+    config = load_config(tmp_path)
+    assert config.grok_webhook is not None
+    assert config.grok_webhook.webhook_url == "http://127.0.0.1:9/webhook"
+
+
 def test_url_rejects_userinfo(tmp_path: Path) -> None:
     toml = """backend = "grok_webhook"
 

@@ -316,7 +316,9 @@ def _parse_grok(section: object, secrets: Mapping[str, Secret]) -> GrokWebhookSe
     if not isinstance(url, str) or not url:
         raise ConfigError("grok_webhook.webhook_url is required")
     parsed, hostname = _parse_url(url, what="grok_webhook.webhook_url")
-    if parsed.scheme != "https" or not hostname:
+    # Loopback http is for tests (a fake webhook). Production stays HTTPS.
+    loopback = hostname in _LOOPBACK_HOSTS and parsed.scheme in {"http", "https"}
+    if not loopback and (parsed.scheme != "https" or not hostname):
         raise ConfigError("grok_webhook.webhook_url must be https")
     return GrokWebhookSettings(
         webhook_url=url,
