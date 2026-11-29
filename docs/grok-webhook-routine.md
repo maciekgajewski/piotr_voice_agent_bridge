@@ -24,22 +24,27 @@ Answer in 1–3 short spoken Polish sentences. No markdown, lists, or stage
 directions. Unknown speakers are guests; share nothing personal about the
 household. Answer every request you are given.
 
-When you have the answer, deliver it with one shell command that posts JSON
-to the bridge reply endpoint on loopback (nothing else):
+When you have the answer, deliver it with one fixed shell command that
+reads a JSON object from standard input and POSTs it to the loopback
+reply endpoint. Do not put the answer on the command line:
 
 ```sh
 curl -sS -H 'Content-Type: application/json' \
-  --data "{\"utterance_id\":\"<utterance_id>\",\"text\":\"<your answer>\"}" \
+  --data-binary @- \
   http://127.0.0.1:8752/reply
 ```
 
-Replace `<utterance_id>` with the payload's id and `<your answer>` with your
-spoken Polish sentences, JSON-escaped. Do not call any other command.
+Write exactly one JSON object to that command's stdin:
+
+`{"utterance_id":"<utterance_id>","text":"<your answer>"}`
+
+`<utterance_id>` is the payload's id; `<your answer>` is your spoken
+Polish sentences. Do not call any other command.
 
 ## Notes for setup (not part of the saved prompt)
 
 - The bot must have no connectors.
 - A leaked webhook key should be rotated, not pasted into chat or logs.
 - The accepted host-side guards are a forced-command key that can only
-  call `/reply`, and an Auto-review rule that allows only this voice reply
-  command over ssh.
+  run the fixed reply command above (JSON on stdin, nothing else), and
+  an Auto-review rule that allows only this voice reply command over ssh.

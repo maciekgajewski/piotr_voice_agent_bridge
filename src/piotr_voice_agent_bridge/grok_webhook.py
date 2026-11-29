@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -27,6 +28,9 @@ REPLY_HOST = "127.0.0.1"
 REPLY_PORT = 8752
 WEBHOOK_TIMEOUT_S = 5.0
 PENDING_LIMIT = 32
+PENDING_TTL_S = 120.0
+REPLY_IO_TIMEOUT_S = 5.0
+REPLY_HANDLER_LIMIT = 32
 _MAX_REPLY_BODY = 65536
 
 
@@ -104,14 +108,19 @@ def post_webhook(
     url: str,
     payload: dict[str, Any],
     api_key: Secret,
-    timeout_s: float,
+    deadline: float,
 ) -> int:
     """POST ``payload`` and return the HTTP status.
 
-    Does not follow redirects and does not honour proxy environment variables.
-    Raises ``TimeoutError`` on a deadline, and ``OSError`` when the host
-    cannot be reached. Never includes the key in raised messages.
+    ``deadline`` is an absolute ``time.monotonic()`` instant measured from
+    ``submit``. Does not follow redirects and does not honour proxy
+    environment variables. Raises ``TimeoutError`` on a deadline, and
+    ``OSError`` when the host cannot be reached. Never includes the key in
+    raised messages. Only the status is used; the body is not read.
     """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("webhook POST timed out")
     body = json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(
         url,
@@ -128,15 +137,9 @@ def post_webhook(
         _NoRedirect(),
     )
     try:
-        with opener.open(request, timeout=timeout_s) as response:
-            status = int(response.status)
-            response.read()
-            return status
+        with opener.open(request, timeout=remaining) as response:
+            return int(response.status)
     except urllib.error.HTTPError as exc:
-        try:
-            exc.read()
-        except OSError:
-            pass
         return int(exc.code)
     except TimeoutError:
         raise
@@ -218,8 +221,26 @@ class ReplyServer(ThreadingHTTPServer):
         if host != REPLY_HOST:
             raise ValueError("reply endpoint must bind 127.0.0.1")
         self.on_reply_post = on_reply_post
+        self._handlers = threading.BoundedSemaphore(REPLY_HANDLER_LIMIT)
         super().__init__((host, port), _ReplyHandler)
         self.timeout = 0.5
+
+    def get_request(self) -> tuple[Any, Any]:
+        sock, addr = super().get_request()
+        sock.settimeout(REPLY_IO_TIMEOUT_S)
+        return sock, addr
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._handlers.acquire(timeout=REPLY_IO_TIMEOUT_S):
+            self.shutdown_request(request)
+            return
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._handlers.release()
 
     @property
     def bind_address(self) -> tuple[str, int]:
@@ -253,6 +274,7 @@ class GrokWebhookBackend:
         reply_port: int = REPLY_PORT,
         timeout_s: float = WEBHOOK_TIMEOUT_S,
         pending_limit: int = PENDING_LIMIT,
+        pending_ttl_s: float = PENDING_TTL_S,
     ) -> None:
         self._on_reply = on_reply
         self._on_failure = on_failure
@@ -260,12 +282,16 @@ class GrokWebhookBackend:
         self._api_key = api_key
         self._timeout_s = timeout_s
         self.pending_limit = pending_limit
+        self._pending_ttl_s = pending_ttl_s
         self._lock = threading.Lock()
         self._closed = False
         self._close_returned = False
         self._in_transit: set[str] = set()
         self._pending: set[str] = set()
+        self._completed: set[str] = set()
         self._workers: list[threading.Thread] = []
+        # Test-only: optional pause after a 200, before the pending slot is taken.
+        self._after_accept: Callable[[], None] | None = None
         self._reply_server = ReplyServer(self._on_reply_post, host=reply_host, port=reply_port)
         self._reply_server.start()
         host, port = self._reply_server.bind_address
@@ -289,16 +315,17 @@ class GrokWebhookBackend:
             if occupied >= self.pending_limit:
                 raise BackendRefused("grok webhook pending queue is full")
             self._in_transit.add(utterance.utterance_id)
+            deadline = time.monotonic() + self._timeout_s
             worker = threading.Thread(
                 target=self._post,
-                args=(utterance,),
+                args=(utterance, deadline),
                 daemon=True,
                 name=f"grok-webhook-{utterance.utterance_id}",
             )
             self._workers.append(worker)
             worker.start()
 
-    def _post(self, utterance: Utterance) -> None:
+    def _post(self, utterance: Utterance, deadline: float) -> None:
         failure: FailureKind | None = None
         accepted = False
         try:
@@ -306,7 +333,7 @@ class GrokWebhookBackend:
                 self._webhook_url,
                 utterance_payload(utterance),
                 self._api_key,
-                self._timeout_s,
+                deadline,
             )
         except TimeoutError:
             failure = "timeout"
@@ -318,21 +345,48 @@ class GrokWebhookBackend:
             else:
                 failure = "refused"
                 logger.info("webhook refused %s with HTTP %s", utterance.utterance_id, status)
+        if accepted and self._after_accept is not None:
+            self._after_accept()
         with self._lock:
             self._in_transit.discard(utterance.utterance_id)
             if self._closed or self._close_returned:
                 return
+            if utterance.utterance_id in self._completed:
+                self._completed.discard(utterance.utterance_id)
+                return
             if accepted:
                 self._pending.add(utterance.utterance_id)
+                worker = threading.Thread(
+                    target=self._expire_pending,
+                    args=(utterance.utterance_id,),
+                    daemon=True,
+                    name=f"grok-pending-ttl-{utterance.utterance_id}",
+                )
+                self._workers.append(worker)
+                worker.start()
                 return
         if failure is not None:
             self._invoke(self._on_failure, utterance.utterance_id, failure)
+
+    def _expire_pending(self, utterance_id: str) -> None:
+        """Drop an unanswered slot so a silent Grok run cannot fill the queue."""
+        deadline = time.monotonic() + self._pending_ttl_s
+        while time.monotonic() < deadline:
+            with self._lock:
+                if self._closed or utterance_id not in self._pending:
+                    return
+            time.sleep(min(0.05, deadline - time.monotonic()))
+        with self._lock:
+            self._pending.discard(utterance_id)
 
     def _on_reply_post(self, utterance_id: str, text: str) -> bool:
         """Handle an inbound ``/reply``. Return False if the backend is closed."""
         with self._lock:
             if self._closed or self._close_returned:
                 return False
+            if utterance_id in self._in_transit:
+                self._completed.add(utterance_id)
+                self._in_transit.discard(utterance_id)
             self._pending.discard(utterance_id)
         logger.info("webhook reply for %s", utterance_id)
         self._invoke(self._on_reply, utterance_id, text)
@@ -358,6 +412,7 @@ class GrokWebhookBackend:
             self._close_returned = True
             self._in_transit.clear()
             self._pending.clear()
+            self._completed.clear()
             workers, self._workers = self._workers, []
         self._reply_server.stop()
         me = threading.current_thread()

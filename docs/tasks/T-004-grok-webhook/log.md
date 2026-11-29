@@ -37,3 +37,16 @@
     ``test_non_200_is_refused_via_on_failure`` fails.
   - Drop ``_NoRedirect`` so urllib follows a 302:
     ``test_redirect_is_not_followed`` fails.
+
+- Codex review session ``01a2288c-05ef-7b73-8fd9-32f81f4a8f10`` (round 1).
+  Fixed the P1: an accepted webhook run now releases its pending slot after
+  120 s (configurable in tests) so unanswered runs cannot fill the queue;
+  a late ``/reply`` is still delivered. Fixed in-scope P2s: an early
+  ``/reply`` cannot leave a stale pending entry; the webhook deadline is
+  measured from ``submit`` and only the HTTP status is read; accepted
+  ``/reply`` sockets have a timeout and a bound on concurrent handlers;
+  the drafted prompt sends JSON on stdin to a fixed ``curl`` command
+  rather than interpolating the answer into the shell; the config loader
+  stays HTTPS-only (tests construct settings directly for the fake
+  loopback server). Fixed the P3: the fake webhook publishes the
+  Authorization header before recording receipt.

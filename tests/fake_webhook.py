@@ -92,11 +92,11 @@ class _WebhookHandler(BaseHTTPRequestHandler):
         result = fake.accept(utterance)
         if result != "opened":
             return
-        fake.record_received(utterance)
         with fake._lock:
             fake._last_authorization = authorization
             status = fake.fixed_status if fake.fixed_status is not None else 200
             fake.fixed_status = None
+        fake.record_received(utterance)
         self._send(status, b"{}")
 
     def _send(self, status: int, body: bytes) -> None:

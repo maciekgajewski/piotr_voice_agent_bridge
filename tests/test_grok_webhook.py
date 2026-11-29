@@ -58,6 +58,7 @@ def _make_backend(
     api_key: Secret | None = None,
     timeout_s: float = WEBHOOK_TIMEOUT_S,
     pending_limit: int = 32,
+    pending_ttl_s: float = 120.0,
 ) -> GrokWebhookBackend:
     return GrokWebhookBackend(
         on_reply,
@@ -68,6 +69,7 @@ def _make_backend(
         reply_port=0,
         timeout_s=timeout_s,
         pending_limit=pending_limit,
+        pending_ttl_s=pending_ttl_s,
     )
 
 
@@ -348,4 +350,59 @@ def test_submit_after_close_raises() -> None:
         else:
             raise AssertionError("submit after close must raise BackendError")
     finally:
+        server.close()
+
+
+def test_unanswered_run_releases_pending_slot() -> None:
+    on_reply, on_failure, collected = collect_events()
+    server = FakeWebhookServer(gate_open=True)
+    backend = _make_backend(on_reply, on_failure, server.url, pending_limit=1, pending_ttl_s=0.2)
+    try:
+        backend.submit(sample_utterance("utt-1"))
+        server.wait_received(1)
+        try:
+            backend.submit(sample_utterance("utt-2"))
+        except BackendError:
+            pass
+        else:
+            raise AssertionError("the unanswered 200 must occupy the only slot")
+        time.sleep(0.35)
+        backend.submit(sample_utterance("utt-2"))
+        server.wait_received(2)
+        status = _post_reply(backend.reply_url, "utt-1", "Późno.")
+        assert status == 200
+        collected.wait_replies(1)
+        assert collected.replies == [("utt-1", "Późno.")]
+    finally:
+        backend.close()
+        server.close()
+
+
+def test_early_reply_does_not_leak_a_slot() -> None:
+    on_reply, on_failure, collected = collect_events()
+    server = FakeWebhookServer(gate_open=True)
+    backend = _make_backend(on_reply, on_failure, server.url, pending_limit=1)
+    passed = threading.Event()
+    allow = threading.Event()
+
+    def pause() -> None:
+        passed.set()
+        if not allow.wait(timeout=1.0):
+            raise AssertionError("early reply did not resume the POST worker")
+
+    backend._after_accept = pause
+    try:
+        backend.submit(sample_utterance("utt-1"))
+        server.wait_received(1)
+        assert passed.wait(timeout=1.0)
+        assert _post_reply(backend.reply_url, "utt-1", "Tak.") == 200
+        collected.wait_replies(1)
+        assert collected.replies == [("utt-1", "Tak.")]
+        allow.set()
+        time.sleep(0.05)
+        backend.submit(sample_utterance("utt-2"))
+        server.wait_received(2)
+    finally:
+        allow.set()
+        backend.close()
         server.close()
