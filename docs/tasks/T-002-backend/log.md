@@ -140,3 +140,10 @@
   - P3: unterminated quoted values in `.env` files are rejected without
     echoing the secret.
 
+- Codex review (tenth pass):
+  - P2: `emit_replies` keeps undelivered IDs in a flushing count so
+    overlapping submits cannot exceed `pending_limit`.
+  - P2: the late-reply contract can be skipped by adapters that time out
+    before the 90 s core deadline (`supports_late_reply = False`); those
+    adapters cover the deadline with `on_failure(..., timeout)`.
+

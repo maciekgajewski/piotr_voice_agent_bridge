@@ -10,6 +10,8 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
+import pytest
+
 from piotr_voice_agent_bridge.backend import (
     Backend,
     BackendError,
@@ -143,6 +145,9 @@ class BackendContractSuite:
 
     __test__ = False
     reply_text = DEFAULT_REPLY_TEXT
+    # Adapters that time out before the 90 s core deadline (openclaw)
+    # should set this to False and cover that timeout via on_failure.
+    supports_late_reply = True
 
     def make_harness(
         self,
@@ -230,6 +235,8 @@ class BackendContractSuite:
             ], f"expected utt-2 then utt-1, got {collected.replies}"
 
     def test_late_reply_is_still_delivered_past_fallback(self) -> None:
+        if not self.supports_late_reply:
+            pytest.skip("this adapter times out before the core late-reply deadline")
         with self._running() as (harness, collected):
             harness.backend.submit(sample_utterance())
             harness.server.gate.open()

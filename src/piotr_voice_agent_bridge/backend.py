@@ -98,6 +98,7 @@ class FakeBackend:
         self._pending: list[str] = []
         self._in_transit: set[str] = set()
         self._inflight = 0
+        self._flushing = 0
         self._closed = False
         self._lock = threading.RLock()
         self._close_returned = False
@@ -111,7 +112,7 @@ class FakeBackend:
                 raise BackendError("backend is closed")
             self._workers = [worker for worker in self._workers if worker.is_alive()]
             if (
-                len(self._pending) + len(self._in_transit) >= self.pending_limit
+                len(self._pending) + len(self._in_transit) + self._flushing >= self.pending_limit
                 or self._inflight >= self.pending_limit
             ):
                 raise BackendRefused("fake backend pending reply queue is full")
@@ -190,13 +191,17 @@ class FakeBackend:
         if after_s:
             self.server.clock.advance(after_s)
         self.server.raise_worker_errors()
-        with self._lock:
-            pending, self._pending = self._pending, []
-        for utterance_id in pending:
+        while True:
             with self._lock:
-                if self._closed or self._close_returned:
+                if self._closed or self._close_returned or not self._pending:
                     return
-            self._invoke(self._on_reply, utterance_id, self._reply_text)
+                utterance_id = self._pending.pop(0)
+                self._flushing += 1
+            try:
+                self._invoke(self._on_reply, utterance_id, self._reply_text)
+            finally:
+                with self._lock:
+                    self._flushing -= 1
 
     def close(self) -> None:
         me = threading.current_thread()
