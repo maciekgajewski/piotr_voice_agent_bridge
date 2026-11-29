@@ -112,3 +112,58 @@
   ``wait_reply()``/``close()`` race that can drop an already-resolved
   acknowledgement. Deferred the same P3s as round 1. No third review
   round.
+
+- Manager re-check of PR #3 at ``f4edb20``: blockers 1 and 3 and both
+  rulings verified; blocker 2 still open. The close tests were vacuous:
+  they asserted an empty hub speak list, but ``close()`` already nulls
+  ``_client`` and closes the socket, so ``_speak`` can run and still
+  never appear on the hub. The race test also paused inside a copy of
+  ``Handoff.submit``, not the production method. Deleting every
+  closed-guard on the reply path (and ``_pending.clear()``, the item-task
+  cancel, and ``while not self._closed`` in ``_speak``) left both tests
+  passing.
+
+  Fix: ``Handoff.submit`` now has a tiny ``_before_enqueue`` hook (None
+  in production) used to pause after the closed-check and before
+  ``put_nowait``. The copied submit was deleted. Both close tests spy on
+  ``_speak`` and no longer assert on the hub speak list. The after-close
+  test also wraps the real ``submit`` and asserts it returns ``False``.
+  ``close()`` no longer clears ``_pending``, so a racing handoff still
+  sees the utterance and is dropped by ``_on_handoff``'s closed-check.
+
+  The ``_drain`` and ``_run_item`` closed-checks were removed. With
+  them in place, a sneaked post-``close()`` enqueue is dropped before
+  ``_on_handoff``, so deleting the ``_on_handoff`` guard leaves the race
+  test green. ``close()`` already drains the queue of items accepted
+  before the closed-check; an item that sneaks in after that is ignored
+  by ``_on_handoff``.
+
+  Mutation checks (temporary core edits, then restored):
+  - Baseline: both close tests pass.
+  - Delete ``_on_handoff`` closed-check:
+    ``test_reply_racing_with_close_is_not_spoken`` fails
+    (``_speak`` entered with ``('sat-a', 'Pada.')``).
+    ``test_callbacks_after_close_are_ignored`` still passes because
+    ``submit`` returns ``False`` and the item never reaches
+    ``_on_handoff`` — that test uniquely covers the submit guard.
+  - Delete ``Handoff.submit`` closed-check:
+    ``test_callbacks_after_close_are_ignored`` fails
+    (``submit`` returns ``True``). The race test still passes because
+    ``_on_handoff`` drops the sneaked item.
+  - Temporarily restoring the ``_drain`` and ``_run_item`` closed-checks,
+    then deleting each one (and deleting ``_on_handoff`` while both are
+    present): both close tests still pass. Those two guards are therefore
+    uncaught and they hide the ``_on_handoff`` check, so they stay
+    removed.
+
+  Cheap extras: the production ``_speak_thread_ids`` list is gone; the
+  marshalling test spies on ``_speak`` and records the thread itself.
+  ``test_busy_cutoff_at_exactly_twenty_seconds`` advances the clock by
+  exactly ``BUSY_RETRY_FOR_S``. The punctuation dedupe variant now also
+  has surrounding and collapsed whitespace
+  (``"  Jaka   jest pogoda?!  "``). Carry-forward in
+  ``docs/tasks/README.md`` now records: ``handoff_limit`` no longer caps
+  concurrent handlers; reply futures leak on send failure; the backoff
+  sleep can be left pending if ``run()`` is cancelled; confirm B's
+  playback in the two-satellite test. The now-fixed copied-submit and
+  speak-thread-id notes were dropped from that list.

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import queue
 import threading
 import time
 from collections.abc import AsyncIterator, Callable
@@ -88,6 +87,19 @@ def run(coro):  # type: ignore[no-untyped-def]
     asyncio.run(coro)
 
 
+def _spy_speak(bridge: Bridge) -> list[tuple[str, str]]:
+    """Record entries to _speak. Does not wrap the hub connection."""
+    entered: list[tuple[str, str]] = []
+    original = bridge._speak
+
+    async def spy(satellite: str, text: str) -> bool:
+        entered.append((satellite, text))
+        return await original(satellite, text)
+
+    bridge._speak = spy  # type: ignore[method-assign]
+    return entered
+
+
 def test_release_then_submit_and_speak_listen_after() -> None:
     async def body() -> None:
         async with running_bridge() as (_bridge, hub, backend, _clock):
@@ -162,7 +174,7 @@ def test_dedupe_normalises_case_and_punctuation() -> None:
             await hub.wait_command("release")
             backend.server.wait_received(1)
             await hub.send_transcript(
-                satellite=SAT_B, utterance_id="utt-2", text="jaka jest pogoda."
+                satellite=SAT_B, utterance_id="utt-2", text="  Jaka   jest pogoda?!  "
             )
             releases = await hub.wait_n("release", 2)
             assert {item["satellite"] for item in releases} == {SAT_A, SAT_B}
@@ -375,6 +387,31 @@ def test_busy_for_twenty_seconds_drops_reply(caplog: pytest.LogCaptureFixture) -
     run(body())
 
 
+def test_busy_cutoff_at_exactly_twenty_seconds(caplog: pytest.LogCaptureFixture) -> None:
+    async def body() -> None:
+        caplog.set_level(logging.WARNING, logger="piotr_voice_agent_bridge.core")
+        async with running_bridge() as (_bridge, hub, backend, clock):
+            hub.set_speak_mode("busy")
+            await hub.send_satellite(SAT_A, AREA_A)
+            await hub.send_transcript(
+                satellite=SAT_A, utterance_id="utt-1", text="jaka jest pogoda"
+            )
+            await hub.wait_command("release")
+            backend.server.wait_received(1)
+            backend.emit_reply("utt-1", "Pada.")
+            await hub.wait_command("speak")
+            await asyncio.sleep(0.05)
+            clock.advance(BUSY_RETRY_FOR_S)
+            await asyncio.sleep(0.05)
+            assert any("giving up speak" in rec.getMessage() for rec in caplog.records)
+            assert len(hub.commands_of("speak")) == 1
+            clock.advance(BUSY_RETRY_S)
+            await asyncio.sleep(0.05)
+            assert len(hub.commands_of("speak")) == 1
+
+    run(body())
+
+
 def test_rate_cap_skips_submit_but_still_releases() -> None:
     async def body() -> None:
         async with running_bridge() as (_bridge, hub, backend, clock):
@@ -430,6 +467,14 @@ def test_worker_callback_is_marshalled_onto_the_loop() -> None:
             )
             await hub.wait_command("release")
             backend.server.wait_received(1)
+            speak_threads: list[int] = []
+            original = bridge._speak
+
+            async def spy(satellite: str, text: str) -> bool:
+                speak_threads.append(threading.get_ident())
+                return await original(satellite, text)
+
+            bridge._speak = spy  # type: ignore[method-assign]
             worker = threading.Thread(
                 target=lambda: backend.emit_reply("utt-1", "Pada."), daemon=True
             )
@@ -437,7 +482,7 @@ def test_worker_callback_is_marshalled_onto_the_loop() -> None:
             await hub.wait_command("speak")
             worker.join(timeout=1)
             assert bridge.loop_thread_id is not None
-            assert bridge.speak_thread_ids == [bridge.loop_thread_id]
+            assert speak_threads == [bridge.loop_thread_id]
 
     run(body())
 
@@ -487,6 +532,17 @@ def test_callbacks_after_close_are_ignored() -> None:
             )
             await hub.wait_command("release")
             backend.server.wait_received(1)
+            assert bridge._handoff is not None
+            spoken = _spy_speak(bridge)
+            submit_results: list[bool] = []
+            real_submit = bridge._handoff.submit
+
+            def tracking_submit(item):  # type: ignore[no-untyped-def]
+                result = real_submit(item)
+                submit_results.append(result)
+                return result
+
+            bridge._handoff.submit = tracking_submit  # type: ignore[method-assign]
             on_reply = bridge._callback_holder["on_reply"]  # type: ignore[attr-defined]
             await bridge.close()
 
@@ -497,7 +553,8 @@ def test_callbacks_after_close_are_ignored() -> None:
             worker.start()
             worker.join(timeout=1)
             await asyncio.sleep(0.05)
-            assert hub.commands_of("speak") == []
+            assert submit_results == [False]
+            assert spoken == []
 
     run(body())
 
@@ -512,28 +569,16 @@ def test_reply_racing_with_close_is_not_spoken() -> None:
             await hub.wait_command("release")
             backend.server.wait_received(1)
             assert bridge._handoff is not None
-            handoff = bridge._handoff
+            spoken = _spy_speak(bridge)
             passed_check = threading.Event()
             allow_continue = threading.Event()
 
-            def racing_submit(item):  # type: ignore[no-untyped-def]
-                with handoff._lock:
-                    if handoff._closed:
-                        return False
+            def pause() -> None:
                 passed_check.set()
                 if not allow_continue.wait(timeout=1.0):
                     raise AssertionError("close() did not resume the racing submit")
-                try:
-                    handoff._queue.put_nowait(item)
-                except queue.Full:
-                    return False
-                try:
-                    handoff._loop.call_soon_threadsafe(handoff._ensure_drain)
-                except RuntimeError:
-                    return False
-                return True
 
-            handoff.submit = racing_submit  # type: ignore[method-assign]
+            bridge._handoff._before_enqueue = pause
             on_reply = bridge._callback_holder["on_reply"]  # type: ignore[attr-defined]
 
             def call() -> None:
@@ -546,7 +591,7 @@ def test_reply_racing_with_close_is_not_spoken() -> None:
             allow_continue.set()
             worker.join(timeout=1)
             await asyncio.sleep(0.05)
-            assert hub.commands_of("speak") == []
+            assert spoken == []
 
     run(body())
 

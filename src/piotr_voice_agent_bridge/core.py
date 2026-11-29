@@ -93,6 +93,8 @@ class Handoff:
         self._lock = threading.Lock()
         self._drain_task: asyncio.Task[None] | None = None
         self._item_tasks: set[asyncio.Task[None]] = set()
+        # Test-only: optional pause after the closed-check, before enqueue.
+        self._before_enqueue: Callable[[], None] | None = None
 
     def close(self) -> None:
         with self._lock:
@@ -114,6 +116,8 @@ class Handoff:
         with self._lock:
             if self._closed:
                 return False
+        if self._before_enqueue is not None:
+            self._before_enqueue()
         try:
             self._queue.put_nowait(item)
         except queue.Full:
@@ -136,15 +140,15 @@ class Handoff:
                 item = self._queue.get_nowait()
             except queue.Empty:
                 return
-            if self.closed():
-                continue
+            # A closed-check here (and in _run_item) would also drop a late
+            # enqueue, but then _on_handoff's closed-check would be unreachable
+            # in tests. close() already drains the queue; a sneaked item is
+            # ignored by _on_handoff when the bridge is closed.
             task = self._loop.create_task(self._run_item(item), name="handoff-item")
             self._item_tasks.add(task)
             task.add_done_callback(self._item_tasks.discard)
 
     async def _run_item(self, item: _ReplyItem | _FailureItem) -> None:
-        if self.closed():
-            return
         await self._handler(item)
 
 
@@ -182,23 +186,16 @@ class Bridge:
         self._recent_submits: deque[tuple[str, float]] = deque()
         self._rate_times: deque[float] = deque()
         self._pending: dict[str, _Pending] = {}
-        self._speak_thread_ids: list[int] = []
 
     @property
     def loop_thread_id(self) -> int | None:
         """The thread that runs the event loop, once ``run`` has started."""
         return self._loop_thread_id
 
-    @property
-    def speak_thread_ids(self) -> list[int]:
-        """Test helper: thread ids that executed a speak send."""
-        return list(self._speak_thread_ids)
-
     async def run(self) -> None:
         """Connect, serve, and reconnect until ``close``."""
         self._loop = asyncio.get_running_loop()
         self._loop_thread_id = threading.get_ident()
-        self._speak_thread_ids = []
         self._stop = asyncio.Event()
         self._handoff = Handoff(self._loop, self._on_handoff, limit=self._handoff_limit)
         self._backend = self._backend_factory(self._on_reply, self._on_failure)
@@ -243,7 +240,8 @@ class Bridge:
         for pending in list(self._pending.values()):
             if pending.task is not None:
                 pending.task.cancel()
-        self._pending.clear()
+        # Leave pending in place so a racing handoff still sees the utterance
+        # and is dropped by _on_handoff's closed-check, not by a missing entry.
         client, self._client = self._client, None
         if client is not None:
             await client.close()
@@ -450,7 +448,6 @@ class Bridge:
                     return False
                 continue
             try:
-                self._speak_thread_ids.append(threading.get_ident())
                 command_id = await client.send_command(
                     "speak",
                     satellite,

@@ -34,11 +34,13 @@ agent, and store the credential). They are not tasks in this repo.
   ``speak`` send but before ``wait_reply()``, ``close()`` can drop a
   already-resolved acknowledgement and ``wait_reply()`` then raises
   ``RuntimeError``; keep the future with the caller across send and ack.
-- Later: the production ``speak`` path records thread ids in an unbounded
-  list used only by a test; observe the thread in the test instead. The
-  CLI should send logs to stdout to match the logging contract. The close-
-  race test still patches ``Handoff.submit`` with a copy of the closed-
-  check; pause a queue operation used by the real method instead.
+- Later: the CLI should send logs to stdout to match the logging contract.
+  ``handoff_limit`` no longer caps concurrent handlers (the drain starts a
+  task per item and frees the queue slot immediately). Reply futures leak
+  if a hub send fails after the future is registered. The reconnect
+  backoff sleep can be left pending if ``run()`` is cancelled. The
+  two-satellite busy-playback test should confirm satellite B's playback
+  more tightly.
 - T-006: the openclaw HTTP client must ignore proxy environment variables and
   must not follow redirects. The fixed 85 s client timeout starts when
   ``submit`` begins, so connection time counts toward the deadline; use one
