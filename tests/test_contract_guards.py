@@ -23,7 +23,10 @@ class _BadSuite(BackendContractSuite):
         on_reply: ReplyCallback,
         on_failure: FailureCallback,
         reply_text: str,
+        *,
+        pending_limit: int = 32,
     ) -> BackendHarness:
+        del pending_limit
         server = FakeServer()
         backend = self.backend_cls(on_reply, on_failure, reply_text, server)
         return BackendHarness(

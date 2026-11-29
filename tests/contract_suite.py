@@ -73,8 +73,10 @@ def make_fake_harness(
     on_reply: ReplyCallback,
     on_failure: FailureCallback,
     reply_text: str,
+    *,
+    pending_limit: int = 32,
 ) -> BackendHarness:
-    backend = FakeBackend(on_reply, on_failure, reply_text=reply_text)
+    backend = FakeBackend(on_reply, on_failure, reply_text=reply_text, pending_limit=pending_limit)
     return BackendHarness(
         backend=backend,
         server=backend.server,
@@ -96,6 +98,8 @@ class BackendContractSuite:
         on_reply: ReplyCallback,
         on_failure: FailureCallback,
         reply_text: str,
+        *,
+        pending_limit: int = 32,
     ) -> BackendHarness:
         raise NotImplementedError
 
@@ -148,7 +152,8 @@ class BackendContractSuite:
         )
         utterance = sample_utterance(speaker="Anna", history=history)
         harness.backend.submit(utterance)
-        assert len(harness.server.received) == 1
+        harness.server.gate.open()
+        harness.server.wait_received(1)
         received = harness.server.received[0]
         assert received.speaker == "Anna"
         assert received.history == history
@@ -186,12 +191,10 @@ class BackendContractSuite:
             raise AssertionError("submit after close must raise BackendError")
 
     def test_full_queue_is_a_sync_refuse(self) -> None:
-        harness, collected = self._harness()
-        limit = getattr(harness.backend, "pending_limit", None)
-        if limit is None:
-            return
-        for index in range(limit):
-            harness.backend.submit(sample_utterance(f"utt-{index}"))
+        on_reply, on_failure, collected = collect_events()
+        harness = self.make_harness(on_reply, on_failure, self.reply_text, pending_limit=2)
+        harness.backend.submit(sample_utterance("utt-0"))
+        harness.backend.submit(sample_utterance("utt-1"))
         try:
             harness.backend.submit(sample_utterance("overflow"))
         except BackendRefused:

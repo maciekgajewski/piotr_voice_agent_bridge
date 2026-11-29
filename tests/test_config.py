@@ -1,3 +1,5 @@
+import os
+import signal
 from pathlib import Path
 
 import pytest
@@ -159,6 +161,17 @@ base_url = "http://[::1]:18789"
     assert config.openclaw.base_url == "http://[::1]:18789"
 
 
+def test_openclaw_model_cannot_be_overridden(tmp_path: Path) -> None:
+    toml = """backend = "openclaw"
+
+[openclaw]
+model = "openclaw/other"
+"""
+    _write_dir(tmp_path, toml, "OPENCLAW_TOKEN=token-value\n")
+    with pytest.raises(ConfigError, match="model is fixed"):
+        load_config(tmp_path)
+
+
 def test_openclaw_timeout_cannot_be_overridden(tmp_path: Path) -> None:
     toml = """backend = "openclaw"
 
@@ -288,3 +301,20 @@ def test_load_config_does_not_read_implicit_paths(
     monkeypatch.chdir(tmp_path)
     with pytest.raises(ConfigError, match="config directory does not exist"):
         load_config(tmp_path / "missing")
+
+
+def test_env_fifo_is_rejected_without_blocking(tmp_path: Path) -> None:
+    tmp_path.chmod(0o700)
+    (tmp_path / "config.toml").write_text('backend = "fake"\n', encoding="utf-8")
+    os.mkfifo(tmp_path / "secrets.env")
+
+    def _alarm(_signum: int, _frame: object) -> None:
+        raise TimeoutError("opening a FIFO .env blocked config loading")
+
+    signal.signal(signal.SIGALRM, _alarm)
+    signal.alarm(2)
+    try:
+        with pytest.raises(ConfigError, match="regular file"):
+            load_config(tmp_path)
+    finally:
+        signal.alarm(0)

@@ -42,3 +42,17 @@
   `FakeBackend.emit_replies` discarded `after_s`) would not have caught a
   backend that dropped replies at the fallback deadline. The suite now
   injects a clock, advances it past 90 s, and then releases the reply.
+
+- Codex read-only review of the PR #2 follow-up (`codex exec --sandbox
+  read-only review --base main`):
+  - P2: open ``*.env`` with ``O_NONBLOCK`` as well as ``O_NOFOLLOW`` so a
+    named pipe cannot hang config loading.
+  - P2: the history/speaker contract opens the transport gate and waits for
+    the payload, so an adapter that delivers asynchronously can still pass.
+  - P2: ``openclaw.model`` is fixed at ``openclaw/voice``. ``base_url`` stays
+    configurable but only for literal ``127.0.0.1`` and ``::1``, as required
+    by the PR review.
+  - P3: ``emit_replies`` checks ``close()`` before each delivery so a
+    callback that closes the backend abandons the rest of the flush.
+  - P3: the full-queue contract now configures ``pending_limit=2`` on the
+    harness instead of skipping adapters that omit the attribute.

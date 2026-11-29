@@ -145,7 +145,7 @@ def _load_secrets(directory: Path) -> dict[str, Secret]:
 
 def _read_secret_file(path: Path) -> str:
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         raise ConfigError(f"{path.name} must be a regular file in the config directory") from None
     closer = fd
@@ -243,18 +243,17 @@ def _parse_openclaw(section: object, secrets: Mapping[str, Secret]) -> OpenclawS
     raw = section if isinstance(section, dict) else {}
     if "timeout_seconds" in raw:
         raise ConfigError("openclaw.timeout_seconds is fixed at 85")
+    if "model" in raw:
+        raise ConfigError("openclaw.model is fixed at openclaw/voice")
     base_url = raw.get("base_url", "http://127.0.0.1:18789")
-    model = raw.get("model", "openclaw/voice")
     if not isinstance(base_url, str) or not base_url:
         raise ConfigError("openclaw.base_url must be a non-empty string")
-    if not isinstance(model, str) or not model:
-        raise ConfigError("openclaw.model must be a non-empty string")
     parsed, hostname = _parse_url(base_url, what="openclaw.base_url")
     if parsed.scheme not in {"http", "https"} or hostname not in _LOOPBACK_HOSTS:
         raise ConfigError("openclaw.base_url must be a loopback http(s) URL")
     return OpenclawSettings(
         base_url=base_url,
-        model=model,
+        model="openclaw/voice",
         timeout_seconds=85.0,
         api_key=_require_secret(secrets, "OPENCLAW_TOKEN"),
     )

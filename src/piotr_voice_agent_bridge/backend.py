@@ -26,6 +26,7 @@ the core's marshal may still run; the core must ignore callbacks after it
 has closed the backend.
 """
 
+import time
 from collections.abc import Callable
 from typing import Literal, Protocol, assert_never, runtime_checkable
 
@@ -105,6 +106,13 @@ class FakeServer:
         self.gate = Gate()
         self.clock = TestClock()
 
+    def wait_received(self, count: int = 1, *, timeout_s: float = 1.0) -> None:
+        deadline = time.monotonic() + timeout_s
+        while len(self.received) < count:
+            if time.monotonic() >= deadline:
+                raise AssertionError("transport did not receive the payload in time")
+            time.sleep(0.01)
+
 
 class FakeBackend:
     """In-memory backend for tests. Replies are delivered only when flushed.
@@ -123,6 +131,7 @@ class FakeBackend:
         *,
         reply_text: str = "Tak.",
         server: FakeServer | None = None,
+        pending_limit: int = 32,
     ) -> None:
         self._on_reply = on_reply
         self._on_failure = on_failure
@@ -130,6 +139,7 @@ class FakeBackend:
         self.server = server or FakeServer()
         # Test-only alias of server.received; not used by production code.
         self.submitted = self.server.received
+        self.pending_limit = pending_limit
         self._pending: list[str] = []
         self._closed = False
 
@@ -170,6 +180,8 @@ class FakeBackend:
             return
         pending, self._pending = self._pending, []
         for utterance_id in pending:
+            if self._closed:
+                return
             self._on_reply(utterance_id, self._reply_text)
 
     def close(self) -> None:

@@ -10,6 +10,7 @@ from contract_suite import (
 from piotr_voice_agent_bridge.backend import (
     BackendError,
     FailureCallback,
+    FailureKind,
     FakeBackend,
     ReplyCallback,
     build_backend,
@@ -26,8 +27,10 @@ class TestFakeBackendContract(BackendContractSuite):
         on_reply: ReplyCallback,
         on_failure: FailureCallback,
         reply_text: str,
+        *,
+        pending_limit: int = 32,
     ) -> BackendHarness:
-        return make_fake_harness(on_reply, on_failure, reply_text)
+        return make_fake_harness(on_reply, on_failure, reply_text, pending_limit=pending_limit)
 
 
 def test_build_backend_selects_fake() -> None:
@@ -99,3 +102,22 @@ def test_utterance_rejects_empty_text() -> None:
     except ValueError:
         return
     raise AssertionError("expected ValueError")
+
+
+def test_emit_replies_stops_if_a_callback_closes() -> None:
+    delivered: list[str] = []
+    holder: dict[str, FakeBackend] = {}
+
+    def on_reply(utterance_id: str, text: str) -> None:
+        delivered.append(utterance_id)
+        holder["backend"].close()
+
+    def on_failure(utterance_id: str, kind: FailureKind) -> None:
+        del utterance_id, kind
+
+    backend = FakeBackend(on_reply, on_failure)
+    holder["backend"] = backend
+    backend.submit(sample_utterance("utt-1"))
+    backend.submit(sample_utterance("utt-2"))
+    backend.emit_replies()
+    assert delivered == ["utt-1"]
