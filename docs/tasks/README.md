@@ -9,17 +9,20 @@ Priority is the table order. Status is `planned`, `in progress`, `blocked` or
 | [T-002](T-002-backend/) | Backend interface, config selection, FakeBackend, contract tests | done |
 | [T-003](T-003-bridge-core/) | Bridge core against a fake hub and the FakeBackend (see carry-forwards) | done |
 | [T-004](T-004-grok-webhook/) | Grok webhook backend and the `/reply` endpoint (fake HTTP) | in progress |
-| T-005 | Grok dry-run gate (waits for M-1/M-2; stop if the median is over 45 s) | planned |
+| T-005 | Grok dry-run gate (waits for M-1/M-1b/M-2; stop if the median is over 45 s) | planned |
 | T-006 | openclaw adapter, tested only against a fake server and the FakeBackend contract suite | planned |
 | T-007 | openclaw dry run (waits for M-3) | planned |
 | T-008 | Deploy the bridge (needs Maciej's go) | planned |
 | T-009 | Hardware acceptance, run once per backend (needs Maciej's go) | planned |
 | T-010 | Docs (needs Maciej's go) | planned |
 
-M-1 and M-2 are steps Maciej does himself (create the Ryszard bot and
-webhook, and store the webhook key). M-3 is done by Maciej or the openclaw
-account owner (enable the openclaw endpoint, create the restricted voice
-agent, and store the credential). They are not tasks in this repo.
+M-1 (Maciej: Ryszard bot, webhook routine, Auto-review rule), M-1b
+(Piotr Sysadmin: dedicated reply account and forced-command
+``authorized_keys``), and M-2 (Maciej: webhook key and config) are
+described in ``docs/grok-webhook-routine.md``. M-3 is done by Maciej or
+the openclaw account owner (enable the openclaw endpoint, create the
+restricted voice agent, and store the credential). They are not tasks in
+this repo.
 
 ## Carry-forwards
 
@@ -43,6 +46,12 @@ agent, and store the credential). They are not tasks in this repo.
   more tightly. A speak retry started just before the 20 s deadline still
   gets the full send and acknowledgement timeouts; cap those waits at the
   time remaining under the deadline.
+- Later: the Grok webhook POST deadline is still per socket operation, not
+  a single end-to-end deadline from ``submit``. ``close()`` can take about
+  192 s in the worst case (joining 32 hung POST workers, 6 s each). The
+  pending-slot TTL is one timer per utterance id with a 50 ms poll, so a
+  resubmit of the same id in that window can be discarded by the previous
+  timer.
 - T-006: the openclaw HTTP client must ignore proxy environment variables and
   must not follow redirects. The fixed 85 s client timeout starts when
   ``submit`` begins, so connection time counts toward the deadline; use one

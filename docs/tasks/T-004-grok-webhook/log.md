@@ -66,3 +66,40 @@
   /reply handlers before it returns; the pending-TTL thread computes
   remaining time once per iteration so sleep cannot get a negative
   duration. No third Codex round.
+
+- Manager review of PR #4 at ``28ce341``: CHANGES REQUESTED. Design
+  calls (a)-(d) confirmed. Fixed both blockers and the cheap additions.
+
+  Blocker 1: ``post_webhook`` now maps ``http.client.HTTPException``
+  (including ``BadStatusLine``, ``LineTooLong``, ``IncompleteRead``) and
+  ``UnicodeEncodeError`` to ``OSError("webhook is unreachable")`` with no
+  exception text. ``_post`` is wrapped in ``try``/``finally`` so the
+  in-transit slot is always released and ``on_failure`` is always called
+  with a fixed kind and a fixed log line; unexpected exceptions are
+  ``unreachable`` and are never logged as text (a Bearer key could appear
+  in an encoding error). ``test_malformed_webhook_response_is_unreachable``
+  uses a raw server that answers ``garbage\r\n\r\n`` and then checks
+  that a second ``submit`` is not refused.
+
+  Mutation (temporary revert of the HTTPException/UnicodeEncodeError
+  catch and of the ``_post`` ``try``/``finally``, then restored):
+  ``test_malformed_webhook_response_is_unreachable`` fails
+  (``http.client.BadStatusLine: garbage`` on the worker thread;
+  ``on_failure`` is not delivered).
+
+  Blocker 2: rewrote ``docs/grok-webhook-routine.md``. The routine runs
+  on Grok's machine, so the reply is ``ssh -i <key-path> <piotr-host>``
+  with a quoted ``JSON_EOF`` heredoc, not a local curl to
+  ``127.0.0.1:8752``. The doc now has the exact ``authorized_keys``
+  forced-command line, a dedicated low-privilege account created by
+  Piotr Sysadmin, the Auto-review rule text, and the split into M-1
+  (Maciej: bot, routine, rule), M-1b (sysadmin: account and
+  ``authorized_keys``), and M-2 (Maciej: env key and config).
+  ``docs/design.md`` §4.3, §7, and §9 and the tasks README now match.
+
+  Cheap additions: reject a non-loopback ``reply_host``; reject an
+  oversize ``/reply`` body (413); clear ``NO_PROXY``/``no_proxy`` in the
+  proxy test; assert the production pending TTL is 120 s. Carry-forward:
+  the POST deadline is still per socket step; ``close()`` can take about
+  192 s in the worst case; the id-keyed TTL timer has a 50 ms resubmit
+  window.

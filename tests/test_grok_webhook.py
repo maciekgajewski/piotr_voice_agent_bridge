@@ -28,6 +28,8 @@ from piotr_voice_agent_bridge.backend import (
 )
 from piotr_voice_agent_bridge.config import AppConfig, GrokWebhookSettings, Secret
 from piotr_voice_agent_bridge.grok_webhook import (
+    _MAX_REPLY_BODY,
+    PENDING_TTL_S,
     REPLY_HOST,
     REPLY_PORT,
     WEBHOOK_TIMEOUT_S,
@@ -58,7 +60,7 @@ def _make_backend(
     api_key: Secret | None = None,
     timeout_s: float = WEBHOOK_TIMEOUT_S,
     pending_limit: int = 32,
-    pending_ttl_s: float = 120.0,
+    pending_ttl_s: float = PENDING_TTL_S,
 ) -> GrokWebhookBackend:
     return GrokWebhookBackend(
         on_reply,
@@ -244,6 +246,8 @@ def test_proxy_env_is_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
     monkeypatch.setenv("https_proxy", "http://127.0.0.1:1")
     monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:1")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
     backend = _make_backend(on_reply, on_failure, server.url)
     try:
         backend.submit(sample_utterance())
@@ -404,5 +408,103 @@ def test_early_reply_does_not_leak_a_slot() -> None:
         server.wait_received(2)
     finally:
         allow.set()
+        backend.close()
+        server.close()
+
+
+def test_malformed_webhook_response_is_unreachable() -> None:
+    ready = threading.Event()
+    port: list[int] = []
+
+    def serve() -> None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(1)
+        port.append(int(sock.getsockname()[1]))
+        ready.set()
+        try:
+            sock.settimeout(2.0)
+            conn, _addr = sock.accept()
+            try:
+                conn.settimeout(2.0)
+                conn.recv(65536)
+                conn.sendall(b"garbage\r\n\r\n")
+            finally:
+                conn.close()
+        finally:
+            sock.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    assert ready.wait(timeout=1.0)
+    on_reply, on_failure, collected = collect_events()
+    backend = _make_backend(
+        on_reply,
+        on_failure,
+        f"http://127.0.0.1:{port[0]}/webhook",
+        pending_limit=1,
+    )
+    try:
+        backend.submit(sample_utterance("utt-malformed"))
+        collected.wait_failures(1, timeout_s=2.0)
+        assert collected.failures == [("utt-malformed", "unreachable")]
+        assert collected.replies == []
+        # The in-transit slot must have been released.
+        backend.submit(sample_utterance("utt-after"))
+    finally:
+        backend.close()
+        thread.join(timeout=1.0)
+
+
+def test_reply_rejects_non_loopback_bind_host() -> None:
+    on_reply, on_failure, _collected = collect_events()
+    with pytest.raises(ValueError, match="127.0.0.1"):
+        GrokWebhookBackend(
+            on_reply,
+            on_failure,
+            webhook_url="http://127.0.0.1:9/webhook",
+            api_key=Secret("test-webhook-key"),
+            reply_host="0.0.0.0",
+            reply_port=0,
+        )
+
+
+def test_reply_rejects_oversize_body() -> None:
+    on_reply, on_failure, collected = collect_events()
+    server = FakeWebhookServer(gate_open=True)
+    backend = _make_backend(on_reply, on_failure, server.url)
+    try:
+        host, port = backend.reply_address
+        payload = b'{"utterance_id":"utt-1","text":"Tak."}'
+        request = (
+            b"POST /reply HTTP/1.1\r\n"
+            b"Host: 127.0.0.1\r\n"
+            + f"Content-Length: {_MAX_REPLY_BODY + 1}\r\n".encode()
+            + b"Content-Type: application/json\r\n"
+            + b"\r\n"
+            + payload
+        )
+        with socket.create_connection((host, port), timeout=1.0) as sock:
+            sock.sendall(request)
+            sock.shutdown(socket.SHUT_WR)
+            response = sock.recv(1024)
+        assert b"413" in response.split(b"\r\n", 1)[0]
+        collected.wait_quiet()
+        assert collected.replies == []
+    finally:
+        backend.close()
+        server.close()
+
+
+def test_pending_ttl_default_is_120_seconds() -> None:
+    assert PENDING_TTL_S == 120.0
+    on_reply, on_failure, _collected = collect_events()
+    server = FakeWebhookServer(gate_open=True)
+    backend = _make_backend(on_reply, on_failure, server.url)
+    try:
+        assert backend._pending_ttl_s == 120.0
+        assert backend._pending_ttl_s == PENDING_TTL_S
+    finally:
         backend.close()
         server.close()
