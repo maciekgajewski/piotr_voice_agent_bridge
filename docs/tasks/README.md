@@ -29,4 +29,8 @@ agent, and store the credential). They are not tasks in this repo.
   - callbacks after close() are ignored;
   - a reply that races with close is not spoken.
 - T-006: the openclaw HTTP client must ignore proxy environment variables and
-  must not follow redirects.
+  must not follow redirects. The fixed 85 s client timeout starts when
+  ``submit`` begins, so connection time counts toward the deadline; use one
+  deadline from submit through the response. FakeBackend currently arms
+  ``request_timeout_s`` after transport acceptance — do not grow that timer
+  further in T-002.

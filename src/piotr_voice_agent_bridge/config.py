@@ -276,7 +276,7 @@ def _parse_openclaw(section: object, secrets: Mapping[str, Secret]) -> OpenclawS
         raise ConfigError("openclaw.model is fixed at openclaw/voice")
     # Loopback-only override (approved): default production endpoint, but
     # tests may point at another 127.0.0.1 / ::1 URL. Model and timeout stay fixed.
-    base_url = raw.get("base_url", "http://127.0.0.1:18789")
+    base_url = raw.get("base_url", "http://127.0.0.1:18789/v1/chat/completions")
     if not isinstance(base_url, str) or not base_url:
         raise ConfigError("openclaw.base_url must be a non-empty string")
     parsed, hostname = _parse_url(base_url, what="openclaw.base_url")

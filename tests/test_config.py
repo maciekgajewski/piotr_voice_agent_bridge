@@ -157,10 +157,22 @@ def test_openclaw_defaults(tmp_path: Path) -> None:
     _write_dir(tmp_path, OPENCLAW_TOML, "OPENCLAW_TOKEN=token-value\n")
     config = load_config(tmp_path)
     assert config.openclaw is not None
-    assert config.openclaw.base_url == "http://127.0.0.1:18789"
+    assert config.openclaw.base_url == "http://127.0.0.1:18789/v1/chat/completions"
     assert config.openclaw.model == "openclaw/voice"
     assert config.openclaw.timeout_seconds == 85.0
     assert config.openclaw.api_key.get_secret_value() == "token-value"
+
+
+def test_openclaw_custom_path_is_preserved(tmp_path: Path) -> None:
+    toml = """backend = "openclaw"
+
+[openclaw]
+base_url = "http://127.0.0.1:18789/custom/chat"
+"""
+    _write_dir(tmp_path, toml, "OPENCLAW_TOKEN=token-value\n")
+    config = load_config(tmp_path)
+    assert config.openclaw is not None
+    assert config.openclaw.base_url == "http://127.0.0.1:18789/custom/chat"
 
 
 def test_openclaw_accepts_ipv6_loopback(tmp_path: Path) -> None:

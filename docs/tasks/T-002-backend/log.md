@@ -212,3 +212,11 @@
   stay fixed. Further timeout/deadline hardening of FakeBackend is out of
   T-002 scope and will be deferred if a later review still asks for it.
 
+- Final Codex read-only review (session 01a22840-ee3f-7b43-b964-7ceed990e6ad):
+  no P1. In-scope P2: the default ``openclaw.base_url`` is now the full
+  documented endpoint, and a custom path is preserved.
+  Out-of-scope P2 (deferred to the T-006 carry-forward): the 85 s client
+  timeout should start at ``submit`` and count connection time; FakeBackend
+  still arms ``request_timeout_s`` after acceptance. No further deadline
+  machinery will be added in T-002.
+
