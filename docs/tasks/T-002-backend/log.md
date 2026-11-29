@@ -187,3 +187,13 @@
   - P2: FakeServer.accept rechecks the deadline before treating a late
     gate open as acceptance, with a regression test.
 
+- Codex review (fifteenth pass):
+  - P2: the request deadline is armed under the same lock that moves the
+    id to pending, before `record_received`.
+  - P2: `emit_reply` / `emit_failure` / `emit_replies` check the stored
+    deadline when they claim a pending id and deliver `timeout` instead
+    of a late reply.
+  - P2: a duplicate outstanding utterance id is refused so the in-transit
+    set cannot collapse two workers into one slot.
+  - P3: `arm_error` is consumed under the server lock.
+

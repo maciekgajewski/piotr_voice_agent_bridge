@@ -256,6 +256,31 @@ def test_pending_limit_holds_slot_during_timeout_transition() -> None:
     backend.close()
 
 
+def test_duplicate_outstanding_id_is_refused() -> None:
+    on_reply, on_failure, _collected = collect_events()
+    backend = FakeBackend(on_reply, on_failure, server=FakeServer(gate_open=False), pending_limit=2)
+    backend.submit(sample_utterance("utt-1"))
+    try:
+        backend.submit(sample_utterance("utt-1"))
+    except BackendRefused:
+        pass
+    else:
+        raise AssertionError("a duplicate outstanding id must be refused")
+    backend.close()
+
+
+def test_emit_reply_after_request_deadline_times_out() -> None:
+    on_reply, on_failure, collected = collect_events()
+    backend = FakeBackend(on_reply, on_failure, request_timeout_s=85.0)
+    backend.submit(sample_utterance("utt-1"))
+    backend.server.wait_received(1)
+    backend.emit_reply("utt-1", "late", after_s=85.1)
+    collected.wait_failures(1)
+    assert collected.replies == []
+    assert collected.failures == [("utt-1", "timeout")]
+    backend.close()
+
+
 def test_pending_limit_includes_in_flight_transport() -> None:
     on_reply, on_failure, _collected = collect_events()
     backend = FakeBackend(on_reply, on_failure, server=FakeServer(gate_open=False), pending_limit=1)

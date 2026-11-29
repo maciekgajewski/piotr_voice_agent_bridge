@@ -108,7 +108,8 @@ class FakeServer:
 
     def arm_error(self, kind: ArmedError) -> None:
         """Fail the next accept before the remote receives a payload."""
-        self._armed_error = kind
+        with self._lock:
+            self._armed_error = kind
 
     def accept(self, utterance: Utterance) -> AcceptResult:
         """Hold the request until the gate opens, shuts down, or the deadline elapses.
@@ -118,9 +119,10 @@ class FakeServer:
         """
         del utterance
         try:
-            if self._armed_error is not None:
-                kind, self._armed_error = self._armed_error, None
-                return kind
+            with self._lock:
+                if self._armed_error is not None:
+                    kind, self._armed_error = self._armed_error, None
+                    return kind
             clock_deadline = self.clock.now + self.gate_timeout_s
             wall_deadline = time.monotonic() + self.gate_timeout_s
             while True:

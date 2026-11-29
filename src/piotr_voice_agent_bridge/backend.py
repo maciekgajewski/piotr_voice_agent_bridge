@@ -102,6 +102,8 @@ class FakeBackend:
         self._in_transit: set[str] = set()
         self._inflight = 0
         self._flushing = 0
+        self._flushing_ids: list[str] = []
+        self._deadlines: dict[str, float] = {}
         self._closed = False
         self._lock = threading.RLock()
         self._close_returned = False
@@ -114,6 +116,12 @@ class FakeBackend:
             if self._closed:
                 raise BackendError("backend is closed")
             self._workers = [worker for worker in self._workers if worker.is_alive()]
+            if (
+                utterance.utterance_id in self._pending
+                or utterance.utterance_id in self._in_transit
+                or utterance.utterance_id in self._flushing_ids
+            ):
+                raise BackendRefused("duplicate utterance id is already outstanding")
             if (
                 len(self._pending) + len(self._in_transit) + self._flushing >= self.pending_limit
                 or self._inflight >= self.pending_limit
@@ -137,6 +145,8 @@ class FakeBackend:
             result = self.server.accept(utterance)
             record = False
             flush_failure: FailureKind | None = None
+            clock_deadline: float | None = None
+            wall_deadline: float | None = None
             with self._lock:
                 # Leave _in_transit until the next bucket is updated, so the
                 # occupied count never drops in a gap between lock sections.
@@ -151,6 +161,10 @@ class FakeBackend:
                     self._inflight -= 1
                     released = True
                     record = True
+                    if self.request_timeout_s is not None:
+                        clock_deadline = self.server.clock.now + self.request_timeout_s
+                        wall_deadline = time.monotonic() + self.request_timeout_s
+                        self._deadlines[utterance.utterance_id] = clock_deadline
                 elif result in ("timeout", "refused", "unreachable"):
                     self._in_transit.discard(utterance.utterance_id)
                     self._flushing += 1
@@ -164,8 +178,10 @@ class FakeBackend:
                     return
             if record:
                 self.server.record_received(utterance)
-                if self.request_timeout_s is not None:
-                    self._wait_for_request_deadline(utterance.utterance_id)
+                if clock_deadline is not None and wall_deadline is not None:
+                    self._wait_for_request_deadline(
+                        utterance.utterance_id, clock_deadline, wall_deadline
+                    )
                 return
             if flush_failure is not None:
                 try:
@@ -178,28 +194,25 @@ class FakeBackend:
                 if not released:
                     self._inflight -= 1
 
-    def _wait_for_request_deadline(self, utterance_id: str) -> None:
-        timeout_s = self.request_timeout_s
-        if timeout_s is None:
-            return
-        clock_deadline = self.server.clock.now + timeout_s
-        wall_deadline = time.monotonic() + timeout_s
+    def _wait_for_request_deadline(
+        self, utterance_id: str, clock_deadline: float, wall_deadline: float
+    ) -> None:
         while True:
             with self._lock:
                 if self._closed or self._close_returned or utterance_id not in self._pending:
                     return
-                timed_out = (
-                    self.server.clock.now >= clock_deadline or time.monotonic() >= wall_deadline
-                )
+                deadline = self._deadlines.get(utterance_id, clock_deadline)
+                timed_out = self.server.clock.now >= deadline or time.monotonic() >= wall_deadline
                 if timed_out:
                     self._pending.remove(utterance_id)
+                    self._deadlines.pop(utterance_id, None)
                     self._flushing += 1
+                    self._flushing_ids.append(utterance_id)
             if timed_out:
                 try:
                     self._invoke(self._on_failure, utterance_id, "timeout")
                 finally:
-                    with self._lock:
-                        self._flushing -= 1
+                    self._end_flush(utterance_id)
                 return
             remaining = min(
                 0.02,
@@ -208,6 +221,24 @@ class FakeBackend:
             )
             if remaining > 0:
                 time.sleep(remaining)
+
+    def _claim_pending_reply(self, utterance_id: str) -> Literal["reply", "timeout"] | None:
+        """Claim a pending id for emit_reply/emit_failure. Lock required."""
+        if self._closed or self._close_returned or utterance_id not in self._pending:
+            return None
+        deadline = self._deadlines.get(utterance_id)
+        expired = deadline is not None and self.server.clock.now >= deadline
+        self._pending.remove(utterance_id)
+        self._deadlines.pop(utterance_id, None)
+        self._flushing += 1
+        self._flushing_ids.append(utterance_id)
+        return "timeout" if expired else "reply"
+
+    def _end_flush(self, utterance_id: str) -> None:
+        with self._lock:
+            self._flushing -= 1
+            if utterance_id in self._flushing_ids:
+                self._flushing_ids.remove(utterance_id)
 
     def _invoke(self, callback: Callable[..., None], *args: object) -> None:
         if self._before_callback is not None:
@@ -226,30 +257,32 @@ class FakeBackend:
             self.server.clock.advance(after_s)
         self.server.raise_worker_errors()
         with self._lock:
-            if self._closed or utterance_id not in self._pending:
-                return
-            self._pending.remove(utterance_id)
-            self._flushing += 1
+            outcome = self._claim_pending_reply(utterance_id)
+        if outcome is None:
+            return
         try:
-            self._invoke(self._on_reply, utterance_id, text)
+            if outcome == "timeout":
+                self._invoke(self._on_failure, utterance_id, "timeout")
+            else:
+                self._invoke(self._on_reply, utterance_id, text)
         finally:
-            with self._lock:
-                self._flushing -= 1
+            self._end_flush(utterance_id)
 
     def emit_failure(self, utterance_id: str, kind: FailureKind, *, after_s: float = 0) -> None:
         if after_s:
             self.server.clock.advance(after_s)
         self.server.raise_worker_errors()
         with self._lock:
-            if self._closed or utterance_id not in self._pending:
-                return
-            self._pending.remove(utterance_id)
-            self._flushing += 1
+            outcome = self._claim_pending_reply(utterance_id)
+        if outcome is None:
+            return
         try:
-            self._invoke(self._on_failure, utterance_id, kind)
+            if outcome == "timeout":
+                self._invoke(self._on_failure, utterance_id, "timeout")
+            else:
+                self._invoke(self._on_failure, utterance_id, kind)
         finally:
-            with self._lock:
-                self._flushing -= 1
+            self._end_flush(utterance_id)
 
     def emit_replies(self, *, after_s: float = 0) -> None:
         """Release every pending reply. Used by tests that flush the queue."""
@@ -260,13 +293,17 @@ class FakeBackend:
             with self._lock:
                 if self._closed or self._close_returned or not self._pending:
                     return
-                utterance_id = self._pending.pop(0)
-                self._flushing += 1
+                utterance_id = self._pending[0]
+                outcome = self._claim_pending_reply(utterance_id)
+            if outcome is None:
+                return
             try:
-                self._invoke(self._on_reply, utterance_id, self._reply_text)
+                if outcome == "timeout":
+                    self._invoke(self._on_failure, utterance_id, "timeout")
+                else:
+                    self._invoke(self._on_reply, utterance_id, self._reply_text)
             finally:
-                with self._lock:
-                    self._flushing -= 1
+                self._end_flush(utterance_id)
 
     def close(self) -> None:
         me = threading.current_thread()
@@ -275,6 +312,7 @@ class FakeBackend:
             self._close_returned = True
             self._pending.clear()
             self._in_transit.clear()
+            self._deadlines.clear()
             workers, self._workers = self._workers, []
         self.server.gate.shutdown()
         # A reply or timeout callback may call close() while still holding
