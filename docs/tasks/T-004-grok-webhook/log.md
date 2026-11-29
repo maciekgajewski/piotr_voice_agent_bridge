@@ -50,3 +50,10 @@
   stays HTTPS-only (tests construct settings directly for the fake
   loopback server). Fixed the P3: the fake webhook publishes the
   Authorization header before recording receipt.
+
+- Codex review session ``01a22891-0336-73b3-a648-22b0ecdecb24`` (round 2,
+  last). No P1s. Deferred the remaining P2s: an early ``/reply`` should
+  not drop the in-transit entry until the POST worker finishes; ``close()``
+  should not return while a ``/reply`` handler can still start a callback;
+  the pending-slot TTL thread can raise ``ValueError`` if ``sleep`` is
+  given a negative duration after a late wake. No third review round.
