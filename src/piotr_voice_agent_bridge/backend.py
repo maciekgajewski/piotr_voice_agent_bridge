@@ -96,6 +96,7 @@ class FakeBackend:
         self.submitted = self.server.received
         self.pending_limit = pending_limit
         self._pending: list[str] = []
+        self._inflight = 0
         self._closed = False
         self._lock = threading.Lock()
         self._workers: list[threading.Thread] = []
@@ -104,18 +105,28 @@ class FakeBackend:
         with self._lock:
             if self._closed:
                 raise BackendError("backend is closed")
-            if len(self._pending) >= self.pending_limit:
+            self._workers = [worker for worker in self._workers if worker.is_alive()]
+            if len(self._pending) >= self.pending_limit or self._inflight >= self.pending_limit:
                 raise BackendRefused("fake backend pending reply queue is full")
             self._pending.append(utterance.utterance_id)
+            self._inflight += 1
         # The worker waits on the transport gate; submit itself must not.
         worker = threading.Thread(
-            target=self.server.accept,
+            target=self._accept,
             args=(utterance,),
             daemon=True,
             name=f"fake-backend-{utterance.utterance_id}",
         )
         worker.start()
-        self._workers.append(worker)
+        with self._lock:
+            self._workers.append(worker)
+
+    def _accept(self, utterance: Utterance) -> None:
+        try:
+            self.server.accept(utterance)
+        finally:
+            with self._lock:
+                self._inflight -= 1
 
     def emit_reply(self, utterance_id: str, text: str, *, after_s: float = 0) -> None:
         if after_s:
@@ -155,7 +166,9 @@ class FakeBackend:
             self._closed = True
             self._pending.clear()
         self.server.gate.shutdown()
-        for worker in self._workers:
+        with self._lock:
+            workers, self._workers = self._workers, []
+        for worker in workers:
             worker.join(timeout=1.0)
         self.server.raise_worker_errors()
 

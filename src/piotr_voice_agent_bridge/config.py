@@ -260,7 +260,12 @@ def _parse_grok(section: object, secrets: Mapping[str, Secret]) -> GrokWebhookSe
 
 
 def _parse_openclaw(section: object, secrets: Mapping[str, Secret]) -> OpenclawSettings:
-    raw = section if isinstance(section, dict) else {}
+    if section is None:
+        raw: dict[str, object] = {}
+    elif not isinstance(section, dict):
+        raise ConfigError("openclaw settings must be a table")
+    else:
+        raw = section
     if "timeout_seconds" in raw:
         raise ConfigError("openclaw.timeout_seconds is fixed at 85")
     if "model" in raw:

@@ -69,3 +69,11 @@
   callback that the backend has already handed to the core's marshal may
   still run; the core must ignore callbacks after it has closed the
   backend.
+
+- Codex read-only review of the re-review follow-up:
+  - P2: in-flight transport workers count toward ``pending_limit``, and
+    finished workers are not retained.
+  - P2: contract tests open the gate and wait for the request before
+    injecting a reply or failure.
+  - P3: a present but non-table ``openclaw`` section is a ConfigError,
+    instead of silently using defaults.

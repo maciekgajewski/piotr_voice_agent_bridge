@@ -170,6 +170,8 @@ class BackendContractSuite:
     def test_reply_matches_utterance_id(self) -> None:
         harness, collected = self._harness()
         harness.backend.submit(sample_utterance("utt-1"))
+        harness.server.gate.open()
+        harness.server.wait_received(1)
         harness.emit_reply("utt-1", self.reply_text)
         assert collected.replies == [("utt-1", self.reply_text)]
         harness.backend.close()
@@ -178,6 +180,8 @@ class BackendContractSuite:
         harness, collected = self._harness()
         harness.backend.submit(sample_utterance("utt-1", text="Pierwsza."))
         harness.backend.submit(sample_utterance("utt-2", text="Druga."))
+        harness.server.gate.open()
+        harness.server.wait_received(2)
         harness.emit_reply("utt-2", "Druga odpowiedź.")
         harness.emit_reply("utt-1", self.reply_text)
         assert collected.replies == [
@@ -189,6 +193,8 @@ class BackendContractSuite:
     def test_late_reply_is_still_delivered_past_fallback(self) -> None:
         harness, collected = self._harness()
         harness.backend.submit(sample_utterance())
+        harness.server.gate.open()
+        harness.server.wait_received(1)
         harness.emit_reply("utt-1", self.reply_text, after_s=FALLBACK_S + 0.1)
         assert collected.reply_at, "a late reply must still invoke the callback"
         assert collected.reply_at[0] > FALLBACK_S, "callback time must be past the fallback"
@@ -214,10 +220,12 @@ class BackendContractSuite:
 
     def test_async_failure_after_submit(self) -> None:
         harness, collected = self._harness()
-        for kind in ("refused", "unreachable", "timeout"):
+        harness.server.gate.open()
+        for index, kind in enumerate(("refused", "unreachable", "timeout"), start=1):
             utterance_id = f"fail-{kind}"
             before = list(collected.failures)
             harness.backend.submit(sample_utterance(utterance_id))
+            harness.server.wait_received(index)
             assert collected.failures == before
             harness.emit_failure(utterance_id, kind)
             assert collected.failures == before + [(utterance_id, kind)]
@@ -227,6 +235,8 @@ class BackendContractSuite:
     def test_close_abandons_pending(self) -> None:
         harness, collected = self._harness()
         harness.backend.submit(sample_utterance())
+        harness.server.gate.open()
+        harness.server.wait_received(1)
         harness.backend.close()
         harness.emit_reply("utt-1", self.reply_text)
         harness.emit_failure("utt-1", "timeout")

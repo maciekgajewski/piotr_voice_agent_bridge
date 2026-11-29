@@ -9,6 +9,7 @@ from contract_suite import (
 
 from piotr_voice_agent_bridge.backend import (
     BackendError,
+    BackendRefused,
     FailureCallback,
     FailureKind,
     FakeBackend,
@@ -125,3 +126,17 @@ def test_emit_replies_stops_if_a_callback_closes() -> None:
     backend.submit(sample_utterance("utt-2"))
     backend.emit_replies()
     assert delivered == ["utt-1"]
+
+
+def test_pending_limit_includes_in_flight_transport() -> None:
+    on_reply, on_failure, _collected = collect_events()
+    backend = FakeBackend(on_reply, on_failure, pending_limit=1)
+    backend.submit(sample_utterance("utt-1"))
+    backend.emit_reply("utt-1", "x")
+    try:
+        backend.submit(sample_utterance("utt-2"))
+    except BackendRefused:
+        pass
+    else:
+        raise AssertionError("in-flight transport work must count toward the limit")
+    backend.close()

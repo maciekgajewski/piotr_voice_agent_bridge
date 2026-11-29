@@ -175,6 +175,12 @@ base_url = "http://[::1]:18789"
     assert config.openclaw.base_url == "http://[::1]:18789"
 
 
+def test_openclaw_section_must_be_a_table(tmp_path: Path) -> None:
+    _write_dir(tmp_path, 'backend = "openclaw"\nopenclaw = 1\n', "OPENCLAW_TOKEN=token-value\n")
+    with pytest.raises(ConfigError, match="must be a table"):
+        load_config(tmp_path)
+
+
 def test_openclaw_model_cannot_be_overridden(tmp_path: Path) -> None:
     toml = """backend = "openclaw"
 
