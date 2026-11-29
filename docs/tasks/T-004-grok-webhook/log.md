@@ -57,3 +57,12 @@
   should not return while a ``/reply`` handler can still start a callback;
   the pending-slot TTL thread can raise ``ValueError`` if ``sleep`` is
   given a negative duration after a late wake. No third review round.
+
+- CI on d0247b1 failed once: test_async_failure_after_submit raced
+  because emit_failure could run before the POST worker recorded the
+  pending slot. The test hook now waits briefly for that slot. While
+  fixing that, also applied the three P2s deferred in round 2: an early
+  /reply no longer drops the in-transit entry; close() joins
+  /reply handlers before it returns; the pending-TTL thread computes
+  remaining time once per iteration so sleep cannot get a negative
+  duration. No third Codex round.

@@ -222,6 +222,8 @@ class ReplyServer(ThreadingHTTPServer):
             raise ValueError("reply endpoint must bind 127.0.0.1")
         self.on_reply_post = on_reply_post
         self._handlers = threading.BoundedSemaphore(REPLY_HANDLER_LIMIT)
+        self._handler_lock = threading.Lock()
+        self._handler_threads: list[threading.Thread] = []
         super().__init__((host, port), _ReplyHandler)
         self.timeout = 0.5
 
@@ -234,7 +236,16 @@ class ReplyServer(ThreadingHTTPServer):
         if not self._handlers.acquire(timeout=REPLY_IO_TIMEOUT_S):
             self.shutdown_request(request)
             return
-        super().process_request(request, client_address)
+        thread = threading.Thread(
+            target=self.process_request_thread,
+            args=(request, client_address),
+            daemon=True,
+            name="grok-reply-handler",
+        )
+        with self._handler_lock:
+            self._handler_threads = [item for item in self._handler_threads if item.is_alive()]
+            self._handler_threads.append(thread)
+        thread.start()
 
     def process_request_thread(self, request: Any, client_address: Any) -> None:
         try:
@@ -258,6 +269,11 @@ class ReplyServer(ThreadingHTTPServer):
         thread = getattr(self, "_thread", None)
         if thread is not None:
             thread.join(timeout=1.0)
+        with self._handler_lock:
+            handlers = list(self._handler_threads)
+            self._handler_threads = []
+        for handler in handlers:
+            handler.join(timeout=REPLY_IO_TIMEOUT_S + 1.0)
 
 
 class GrokWebhookBackend:
@@ -371,13 +387,15 @@ class GrokWebhookBackend:
     def _expire_pending(self, utterance_id: str) -> None:
         """Drop an unanswered slot so a silent Grok run cannot fill the queue."""
         deadline = time.monotonic() + self._pending_ttl_s
-        while time.monotonic() < deadline:
+        while True:
+            remaining = deadline - time.monotonic()
             with self._lock:
                 if self._closed or utterance_id not in self._pending:
                     return
-            time.sleep(min(0.05, deadline - time.monotonic()))
-        with self._lock:
-            self._pending.discard(utterance_id)
+                if remaining <= 0:
+                    self._pending.discard(utterance_id)
+                    return
+            time.sleep(min(0.05, remaining))
 
     def _on_reply_post(self, utterance_id: str, text: str) -> bool:
         """Handle an inbound ``/reply``. Return False if the backend is closed."""
@@ -386,7 +404,6 @@ class GrokWebhookBackend:
                 return False
             if utterance_id in self._in_transit:
                 self._completed.add(utterance_id)
-                self._in_transit.discard(utterance_id)
             self._pending.discard(utterance_id)
         logger.info("webhook reply for %s", utterance_id)
         self._invoke(self._on_reply, utterance_id, text)
@@ -394,10 +411,17 @@ class GrokWebhookBackend:
 
     def _emit_failure_for_test(self, utterance_id: str, kind: FailureKind) -> None:
         """Test hook used by the contract suite after a successful POST."""
-        with self._lock:
-            if self._closed or self._close_returned or utterance_id not in self._pending:
+        deadline = time.monotonic() + 1.0
+        while True:
+            with self._lock:
+                if self._closed or self._close_returned or utterance_id in self._completed:
+                    return
+                if utterance_id in self._pending:
+                    self._pending.discard(utterance_id)
+                    break
+            if time.monotonic() >= deadline:
                 return
-            self._pending.discard(utterance_id)
+            time.sleep(0.01)
         self._invoke(self._on_failure, utterance_id, kind)
 
     def _invoke(self, callback: Callable[..., None], *args: object) -> None:
@@ -409,13 +433,14 @@ class GrokWebhookBackend:
     def close(self) -> None:
         with self._lock:
             self._closed = True
-            self._close_returned = True
-            self._in_transit.clear()
-            self._pending.clear()
-            self._completed.clear()
             workers, self._workers = self._workers, []
         self._reply_server.stop()
         me = threading.current_thread()
         for worker in workers:
             if worker is not me:
                 worker.join(timeout=self._timeout_s + 1.0)
+        with self._lock:
+            self._close_returned = True
+            self._in_transit.clear()
+            self._pending.clear()
+            self._completed.clear()
