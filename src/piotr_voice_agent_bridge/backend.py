@@ -103,7 +103,8 @@ class FakeBackend:
         self._inflight = 0
         self._flushing = 0
         self._flushing_ids: list[str] = []
-        self._deadlines: dict[str, float] = {}
+        self._timers: dict[str, tuple[float, float, int]] = {}
+        self._next_token = 0
         self._closed = False
         self._lock = threading.RLock()
         self._close_returned = False
@@ -129,17 +130,19 @@ class FakeBackend:
                 raise BackendRefused("fake backend pending reply queue is full")
             self._in_transit.add(utterance.utterance_id)
             self._inflight += 1
+            token = self._next_token
+            self._next_token += 1
             # Register and start under the lock so close() cannot miss the worker.
             worker = threading.Thread(
                 target=self._accept,
-                args=(utterance,),
+                args=(utterance, token),
                 daemon=True,
                 name=f"fake-backend-{utterance.utterance_id}",
             )
             self._workers.append(worker)
             worker.start()
 
-    def _accept(self, utterance: Utterance) -> None:
+    def _accept(self, utterance: Utterance, token: int) -> None:
         released = False
         try:
             result = self.server.accept(utterance)
@@ -164,10 +167,15 @@ class FakeBackend:
                     if self.request_timeout_s is not None:
                         clock_deadline = self.server.clock.now + self.request_timeout_s
                         wall_deadline = time.monotonic() + self.request_timeout_s
-                        self._deadlines[utterance.utterance_id] = clock_deadline
+                        self._timers[utterance.utterance_id] = (
+                            clock_deadline,
+                            wall_deadline,
+                            token,
+                        )
                 elif result in ("timeout", "refused", "unreachable"):
                     self._in_transit.discard(utterance.utterance_id)
                     self._flushing += 1
+                    self._flushing_ids.append(utterance.utterance_id)
                     self._inflight -= 1
                     released = True
                     flush_failure = result
@@ -180,32 +188,42 @@ class FakeBackend:
                 self.server.record_received(utterance)
                 if clock_deadline is not None and wall_deadline is not None:
                     self._wait_for_request_deadline(
-                        utterance.utterance_id, clock_deadline, wall_deadline
+                        utterance.utterance_id, token, clock_deadline, wall_deadline
                     )
                 return
             if flush_failure is not None:
                 try:
                     self._invoke(self._on_failure, utterance.utterance_id, flush_failure)
                 finally:
-                    with self._lock:
-                        self._flushing -= 1
+                    self._end_flush(utterance.utterance_id)
         finally:
             with self._lock:
                 if not released:
                     self._inflight -= 1
 
     def _wait_for_request_deadline(
-        self, utterance_id: str, clock_deadline: float, wall_deadline: float
+        self,
+        utterance_id: str,
+        token: int,
+        clock_deadline: float,
+        wall_deadline: float,
     ) -> None:
         while True:
             with self._lock:
-                if self._closed or self._close_returned or utterance_id not in self._pending:
+                timer = self._timers.get(utterance_id)
+                if (
+                    self._closed
+                    or self._close_returned
+                    or utterance_id not in self._pending
+                    or timer is None
+                    or timer[2] != token
+                ):
                     return
-                deadline = self._deadlines.get(utterance_id, clock_deadline)
-                timed_out = self.server.clock.now >= deadline or time.monotonic() >= wall_deadline
+                clock_due, wall_due, _ = timer
+                timed_out = self.server.clock.now >= clock_due or time.monotonic() >= wall_due
                 if timed_out:
                     self._pending.remove(utterance_id)
-                    self._deadlines.pop(utterance_id, None)
+                    self._timers.pop(utterance_id, None)
                     self._flushing += 1
                     self._flushing_ids.append(utterance_id)
             if timed_out:
@@ -226,10 +244,13 @@ class FakeBackend:
         """Claim a pending id for emit_reply/emit_failure. Lock required."""
         if self._closed or self._close_returned or utterance_id not in self._pending:
             return None
-        deadline = self._deadlines.get(utterance_id)
-        expired = deadline is not None and self.server.clock.now >= deadline
+        timer = self._timers.get(utterance_id)
+        expired = False
+        if timer is not None:
+            clock_due, wall_due, _ = timer
+            expired = self.server.clock.now >= clock_due or time.monotonic() >= wall_due
         self._pending.remove(utterance_id)
-        self._deadlines.pop(utterance_id, None)
+        self._timers.pop(utterance_id, None)
         self._flushing += 1
         self._flushing_ids.append(utterance_id)
         return "timeout" if expired else "reply"
@@ -312,7 +333,7 @@ class FakeBackend:
             self._close_returned = True
             self._pending.clear()
             self._in_transit.clear()
-            self._deadlines.clear()
+            self._timers.clear()
             workers, self._workers = self._workers, []
         self.server.gate.shutdown()
         # A reply or timeout callback may call close() while still holding

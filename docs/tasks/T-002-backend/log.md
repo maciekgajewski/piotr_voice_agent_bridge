@@ -197,3 +197,12 @@
     set cannot collapse two workers into one slot.
   - P3: `arm_error` is consumed under the server lock.
 
+- Codex review (sixteenth pass):
+  - P2: each timeout worker carries a submit token and only claims the
+    pending request if that token still matches, so a reused id cannot
+    inherit the previous wall deadline.
+  - P2: `_claim_pending_reply` uses the same stored clock and wall
+    deadlines as the timeout worker.
+  - P3: transport-failure ids are added to `_flushing_ids` until the
+    callback finishes.
+
