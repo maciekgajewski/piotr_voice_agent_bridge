@@ -4,8 +4,9 @@ Later adapters (T-005, T-006) subclass ``BackendContractSuite`` and implement
 ``make_harness``. The suite is not collected by pytest on its own.
 """
 
+import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from piotr_voice_agent_bridge.backend import (
     Backend,
@@ -14,19 +15,21 @@ from piotr_voice_agent_bridge.backend import (
     FailureCallback,
     FailureKind,
     FakeBackend,
-    FakeServer,
     ReplyCallback,
 )
+from piotr_voice_agent_bridge.testing import FakeServer, TestClock
 from piotr_voice_agent_bridge.utterance import HistoryTurn, Utterance
 
 FALLBACK_S = 90.0
 DEFAULT_REPLY_TEXT = "Tak, słyszę."
+SUBMIT_TIMEOUT_S = 0.5
 
 
 @dataclass
 class Collected:
     replies: list[tuple[str, str]]
     failures: list[tuple[str, FailureKind]]
+    reply_at: list[float] = field(default_factory=list)
 
 
 @dataclass
@@ -47,6 +50,29 @@ def collect_events() -> tuple[ReplyCallback, FailureCallback, Collected]:
         collected.failures.append((utterance_id, kind))
 
     return on_reply, on_failure, collected
+
+
+def run_submit(
+    backend: Backend, utterance: Utterance, *, timeout_s: float = SUBMIT_TIMEOUT_S
+) -> None:
+    """Call ``submit`` on a worker thread and require that it returns quickly."""
+    errors: list[BaseException] = []
+
+    def target() -> None:
+        try:
+            backend.submit(utterance)
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=target, daemon=True, name="contract-submit")
+    thread.start()
+    thread.join(timeout=timeout_s)
+    if thread.is_alive():
+        raise AssertionError(
+            f"submit did not return within {timeout_s} s while the gate was closed"
+        )
+    if errors:
+        raise errors[0]
 
 
 def sample_utterance(
@@ -104,30 +130,49 @@ class BackendContractSuite:
         raise NotImplementedError
 
     def _harness(self) -> tuple[BackendHarness, Collected]:
-        on_reply, on_failure, collected = collect_events()
-        return self.make_harness(on_reply, on_failure, self.reply_text), collected
+        collected = Collected(replies=[], failures=[])
+        clock_holder: dict[str, TestClock] = {}
+
+        def on_reply(utterance_id: str, text: str) -> None:
+            collected.reply_at.append(clock_holder["clock"].now)
+            collected.replies.append((utterance_id, text))
+
+        def on_failure(utterance_id: str, kind: FailureKind) -> None:
+            collected.failures.append((utterance_id, kind))
+
+        harness = self.make_harness(on_reply, on_failure, self.reply_text)
+        clock_holder["clock"] = harness.server.clock
+        return harness, collected
 
     def test_submit_returns_before_reply(self) -> None:
         harness, collected = self._harness()
-        harness.backend.submit(sample_utterance())
+        run_submit(harness.backend, sample_utterance())
+        harness.server.raise_worker_errors()
         assert collected.replies == []
         assert collected.failures == []
-        assert not harness.server.gate.is_open
+        harness.backend.close()
 
     def test_submit_returns_before_gate_opens(self) -> None:
         harness, collected = self._harness()
-        harness.backend.submit(sample_utterance())
-        assert not harness.server.gate.is_open
-        assert collected.replies == []
-        harness.server.gate.open()
-        harness.emit_reply("utt-1", self.reply_text)
-        assert collected.replies == [("utt-1", self.reply_text)]
+        try:
+            run_submit(harness.backend, sample_utterance())
+            harness.server.raise_worker_errors()
+            assert not harness.server.gate.is_open
+            assert collected.replies == []
+            harness.server.gate.open()
+            harness.server.wait_received(1)
+            harness.emit_reply("utt-1", self.reply_text)
+            assert collected.replies == [("utt-1", self.reply_text)]
+        finally:
+            harness.server.gate.shutdown()
+            harness.backend.close()
 
     def test_reply_matches_utterance_id(self) -> None:
         harness, collected = self._harness()
         harness.backend.submit(sample_utterance("utt-1"))
         harness.emit_reply("utt-1", self.reply_text)
         assert collected.replies == [("utt-1", self.reply_text)]
+        harness.backend.close()
 
     def test_out_of_order_replies_keep_their_ids(self) -> None:
         harness, collected = self._harness()
@@ -135,14 +180,20 @@ class BackendContractSuite:
         harness.backend.submit(sample_utterance("utt-2", text="Druga."))
         harness.emit_reply("utt-2", "Druga odpowiedź.")
         harness.emit_reply("utt-1", self.reply_text)
-        assert collected.replies == [("utt-2", "Druga odpowiedź."), ("utt-1", self.reply_text)]
+        assert collected.replies == [
+            ("utt-2", "Druga odpowiedź."),
+            ("utt-1", self.reply_text),
+        ], f"expected utt-2 then utt-1, got {collected.replies}"
+        harness.backend.close()
 
     def test_late_reply_is_still_delivered_past_fallback(self) -> None:
         harness, collected = self._harness()
         harness.backend.submit(sample_utterance())
         harness.emit_reply("utt-1", self.reply_text, after_s=FALLBACK_S + 0.1)
-        assert harness.server.clock.now > FALLBACK_S
+        assert collected.reply_at, "a late reply must still invoke the callback"
+        assert collected.reply_at[0] > FALLBACK_S, "callback time must be past the fallback"
         assert collected.replies == [("utt-1", self.reply_text)]
+        harness.backend.close()
 
     def test_history_and_speaker_reach_the_transport(self) -> None:
         harness, _collected = self._harness()
@@ -155,10 +206,11 @@ class BackendContractSuite:
         harness.server.gate.open()
         harness.server.wait_received(1)
         received = harness.server.received[0]
-        assert received.speaker == "Anna"
+        assert received.speaker == "Anna", "speaker Anna must reach the transport"
         assert received.history == history
         assert received.utterance_id == "utt-1"
         assert received.text == "Cześć."
+        harness.backend.close()
 
     def test_async_failure_after_submit(self) -> None:
         harness, collected = self._harness()
@@ -170,6 +222,7 @@ class BackendContractSuite:
             harness.emit_failure(utterance_id, kind)
             assert collected.failures == before + [(utterance_id, kind)]
             assert collected.replies == []
+        harness.backend.close()
 
     def test_close_abandons_pending(self) -> None:
         harness, collected = self._harness()
@@ -203,3 +256,4 @@ class BackendContractSuite:
             raise AssertionError("a full queue must raise BackendRefused from submit")
         assert collected.replies == []
         assert collected.failures == []
+        harness.backend.close()

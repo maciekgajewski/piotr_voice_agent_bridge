@@ -56,3 +56,16 @@
     callback that closes the backend abandons the rest of the flush.
   - P3: the full-queue contract now configures ``pending_limit=2`` on the
     harness instead of skipping adapters that omit the attribute.
+
+- PR #2 re-review: the transport gate now blocks on a ``threading.Event``
+  (with a timeout); ``submit`` is exercised on a thread and must return
+  within 0.5 s while the gate is closed; FakeBackend's worker waits on the
+  gate and worker exceptions are surfaced to the test. Test doubles moved
+  to ``piotr_voice_agent_bridge.testing``. T-003 carry-forward lists the
+  marshalling, full-handoff, post-close, and close-race tests.
+- Close wording (aligned with the Backend interface): ``close`` stops
+  accepting work. Pending replies and failures are abandoned and must not
+  be delivered; ``close`` must not invoke callbacks after it returns. A
+  callback that the backend has already handed to the core's marshal may
+  still run; the core must ignore callbacks after it has closed the
+  backend.

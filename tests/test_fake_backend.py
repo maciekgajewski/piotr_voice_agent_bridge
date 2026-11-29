@@ -64,7 +64,10 @@ def test_submitted_alias_is_the_server_payload() -> None:
     utterance = sample_utterance()
     backend.submit(utterance)
     assert backend.submitted is backend.server.received
+    backend.server.gate.open()
+    backend.server.wait_received(1)
     assert backend.submitted == [utterance]
+    backend.close()
 
 
 def test_emit_replies_respects_after_s() -> None:
@@ -74,6 +77,7 @@ def test_emit_replies_respects_after_s() -> None:
     backend.emit_replies(after_s=91)
     assert backend.server.clock.now == 91
     assert collected.replies == [("utt-1", DEFAULT_REPLY_TEXT)]
+    backend.close()
 
 
 def test_close_then_submit_raises() -> None:

@@ -1,0 +1,99 @@
+"""Test-only transport doubles used by FakeBackend and the contract suite."""
+
+from __future__ import annotations
+
+import threading
+import time
+
+from piotr_voice_agent_bridge.utterance import Utterance
+
+
+class TestClock:
+    """Test-only clock that tests can advance without sleeping."""
+
+    def __init__(self, now: float = 0.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class Gate:
+    """Test-only transport gate.
+
+    ``wait`` blocks (with a timeout) until ``open`` or ``shutdown``. This holds
+    the fake transport the way a real HTTP server would hold a request, so a
+    worker that hits the server before the test opens the gate waits instead
+    of raising in that thread.
+    """
+
+    def __init__(self, timeout_s: float = 5.0) -> None:
+        self._opened = threading.Event()
+        self._shutdown = threading.Event()
+        self._released = threading.Event()
+        self._timeout_s = timeout_s
+
+    @property
+    def is_open(self) -> bool:
+        return self._opened.is_set()
+
+    def open(self) -> None:
+        self._opened.set()
+        self._released.set()
+
+    def shutdown(self) -> None:
+        self._shutdown.set()
+        self._released.set()
+
+    def wait(self, timeout_s: float | None = None) -> bool:
+        """Block until the gate opens. Return False if shut down or timed out."""
+        timeout = self._timeout_s if timeout_s is None else timeout_s
+        if not self._released.wait(timeout=timeout):
+            return False
+        return self._opened.is_set()
+
+
+class FakeServer:
+    """Test-only fake remote: payloads the adapter handed to its transport."""
+
+    def __init__(self) -> None:
+        self.received: list[Utterance] = []
+        self.gate = Gate()
+        self.clock = TestClock()
+        self._lock = threading.Lock()
+        self._worker_errors: list[BaseException] = []
+
+    def accept(self, utterance: Utterance) -> None:
+        """Hold the request until the gate opens, then record the payload."""
+        try:
+            if not self.gate.wait():
+                return
+            with self._lock:
+                self.received.append(utterance)
+        except BaseException as exc:
+            self.record_worker_error(exc)
+
+    def record_worker_error(self, exc: BaseException) -> None:
+        with self._lock:
+            self._worker_errors.append(exc)
+
+    def raise_worker_errors(self) -> None:
+        with self._lock:
+            errors = list(self._worker_errors)
+        if errors:
+            raise errors[0]
+
+    def wait_received(self, count: int = 1, *, timeout_s: float = 1.0) -> None:
+        deadline = time.monotonic() + timeout_s
+        while True:
+            self.raise_worker_errors()
+            with self._lock:
+                got = len(self.received)
+            if got >= count:
+                return
+            if time.monotonic() >= deadline:
+                raise AssertionError("transport did not receive the payload in time")
+            time.sleep(0.01)

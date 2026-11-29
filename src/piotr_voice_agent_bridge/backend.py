@@ -21,16 +21,18 @@ after ``submit`` returns (refused, unreachable, timeout) are reported with
 ``on_failure(utterance_id, kind)``.
 
 ``close`` stops accepting work. Pending replies and failures are abandoned
-and must not be delivered. A callback that the backend has already handed to
-the core's marshal may still run; the core must ignore callbacks after it
-has closed the backend.
+and must not be delivered; ``close`` must not invoke callbacks after it
+returns. A callback that the backend has already handed to the core's
+marshal may still run; the core must ignore callbacks after it has closed
+the backend.
 """
 
-import time
+import threading
 from collections.abc import Callable
 from typing import Literal, Protocol, assert_never, runtime_checkable
 
 from piotr_voice_agent_bridge.config import AppConfig
+from piotr_voice_agent_bridge.testing import FakeServer
 from piotr_voice_agent_bridge.utterance import Utterance
 
 FailureKind = Literal["refused", "unreachable", "timeout"]
@@ -67,59 +69,12 @@ class Backend(Protocol):
         """Stop accepting work and abandon anything still pending."""
 
 
-class TestClock:
-    """Test-only clock that tests can advance without sleeping."""
-
-    def __init__(self, now: float = 0.0) -> None:
-        self.now = now
-
-    def __call__(self) -> float:
-        return self.now
-
-    def advance(self, seconds: float) -> None:
-        self.now += seconds
-
-
-class Gate:
-    """Test-only transport gate.
-
-    ``wait`` raises if it is called while the gate is still closed, so a
-    backend that blocks on the transport inside ``submit`` fails immediately.
-    """
-
-    def __init__(self) -> None:
-        self.is_open = False
-
-    def open(self) -> None:
-        self.is_open = True
-
-    def wait(self) -> None:
-        if not self.is_open:
-            raise AssertionError("submit waited for the transport before the gate opened")
-
-
-class FakeServer:
-    """Test-only fake remote: payloads the adapter handed to its transport."""
-
-    def __init__(self) -> None:
-        self.received: list[Utterance] = []
-        self.gate = Gate()
-        self.clock = TestClock()
-
-    def wait_received(self, count: int = 1, *, timeout_s: float = 1.0) -> None:
-        deadline = time.monotonic() + timeout_s
-        while len(self.received) < count:
-            if time.monotonic() >= deadline:
-                raise AssertionError("transport did not receive the payload in time")
-            time.sleep(0.01)
-
-
 class FakeBackend:
     """In-memory backend for tests. Replies are delivered only when flushed.
 
-    Test-only: ``submitted`` is an alias for the fake server's received
-    payloads. This class has no locks and is not safe to use from more than
-    one thread.
+    Test-only. ``submitted`` is an alias for the fake server's received
+    payloads, filled once the transport worker has passed the gate. A lock
+    protects pending state from that worker.
     """
 
     pending_limit = 32
@@ -142,51 +97,67 @@ class FakeBackend:
         self.pending_limit = pending_limit
         self._pending: list[str] = []
         self._closed = False
+        self._lock = threading.Lock()
+        self._workers: list[threading.Thread] = []
 
     def submit(self, utterance: Utterance) -> None:
-        if self._closed:
-            raise BackendError("backend is closed")
-        if len(self._pending) >= self.pending_limit:
-            raise BackendRefused("fake backend pending reply queue is full")
-        # Record the payload without waiting on the transport gate.
-        self.server.received.append(utterance)
-        self._pending.append(utterance.utterance_id)
+        with self._lock:
+            if self._closed:
+                raise BackendError("backend is closed")
+            if len(self._pending) >= self.pending_limit:
+                raise BackendRefused("fake backend pending reply queue is full")
+            self._pending.append(utterance.utterance_id)
+        # The worker waits on the transport gate; submit itself must not.
+        worker = threading.Thread(
+            target=self.server.accept,
+            args=(utterance,),
+            daemon=True,
+            name=f"fake-backend-{utterance.utterance_id}",
+        )
+        worker.start()
+        self._workers.append(worker)
 
     def emit_reply(self, utterance_id: str, text: str, *, after_s: float = 0) -> None:
         if after_s:
             self.server.clock.advance(after_s)
-        if self._closed:
-            return
-        if utterance_id not in self._pending:
-            return
-        self._pending.remove(utterance_id)
+        self.server.raise_worker_errors()
+        with self._lock:
+            if self._closed or utterance_id not in self._pending:
+                return
+            self._pending.remove(utterance_id)
         self._on_reply(utterance_id, text)
 
     def emit_failure(self, utterance_id: str, kind: FailureKind, *, after_s: float = 0) -> None:
         if after_s:
             self.server.clock.advance(after_s)
-        if self._closed:
-            return
-        if utterance_id not in self._pending:
-            return
-        self._pending.remove(utterance_id)
+        self.server.raise_worker_errors()
+        with self._lock:
+            if self._closed or utterance_id not in self._pending:
+                return
+            self._pending.remove(utterance_id)
         self._on_failure(utterance_id, kind)
 
     def emit_replies(self, *, after_s: float = 0) -> None:
         """Release every pending reply. Used by tests that flush the queue."""
         if after_s:
             self.server.clock.advance(after_s)
-        if self._closed:
-            return
-        pending, self._pending = self._pending, []
+        self.server.raise_worker_errors()
+        with self._lock:
+            pending, self._pending = self._pending, []
         for utterance_id in pending:
-            if self._closed:
-                return
+            with self._lock:
+                if self._closed:
+                    return
             self._on_reply(utterance_id, self._reply_text)
 
     def close(self) -> None:
-        self._closed = True
-        self._pending.clear()
+        with self._lock:
+            self._closed = True
+            self._pending.clear()
+        self.server.gate.shutdown()
+        for worker in self._workers:
+            worker.join(timeout=1.0)
+        self.server.raise_worker_errors()
 
 
 def build_backend(

@@ -5,12 +5,8 @@ from dataclasses import replace
 import pytest
 from contract_suite import BackendContractSuite, BackendHarness
 
-from piotr_voice_agent_bridge.backend import (
-    FailureCallback,
-    FailureKind,
-    FakeServer,
-    ReplyCallback,
-)
+from piotr_voice_agent_bridge.backend import FailureCallback, FailureKind, ReplyCallback
+from piotr_voice_agent_bridge.testing import FakeServer
 from piotr_voice_agent_bridge.utterance import Utterance
 
 
@@ -37,6 +33,9 @@ class _BadSuite(BackendContractSuite):
         )
 
 
+# The cheats live in the harness emitters (emit_reply / emit_failure),
+# except WaitsInSubmit, which blocks on the transport inside submit, and
+# StripsContext, which drops history and speaker before they reach the server.
 class AlwaysUtt1:
     def __init__(
         self,
@@ -204,20 +203,20 @@ class _StripsContextSuite(_BadSuite):
 
 
 def test_always_utt1_fails_out_of_order() -> None:
-    with pytest.raises(AssertionError):
+    with pytest.raises(AssertionError, match="utt-2"):
         _AlwaysUtt1Suite().test_out_of_order_replies_keep_their_ids()
 
 
 def test_wait_in_submit_fails_the_gate() -> None:
-    with pytest.raises(AssertionError, match="gate"):
+    with pytest.raises(AssertionError, match="gate was closed"):
         _WaitsInSubmitSuite().test_submit_returns_before_gate_opens()
 
 
 def test_drops_late_fails_late_reply() -> None:
-    with pytest.raises(AssertionError):
+    with pytest.raises(AssertionError, match="callback"):
         _DropsLateSuite().test_late_reply_is_still_delivered_past_fallback()
 
 
 def test_strips_context_fails_payload_hook() -> None:
-    with pytest.raises(AssertionError):
+    with pytest.raises(AssertionError, match="Anna"):
         _StripsContextSuite().test_history_and_speaker_reach_the_transport()

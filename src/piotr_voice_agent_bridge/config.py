@@ -95,23 +95,28 @@ def load_config(directory: Path) -> AppConfig:
     """Load config.toml and *.env from ``directory`` only.
 
     Does not search the process working directory or any other path.
-    The directory must not be group- or world-writable. ``*.env`` files are
-    opened with ``O_NOFOLLOW`` and must be regular files, owned by the
+    The directory must be owned by the current user and must not be group-
+    or world-writable. ``config.toml`` must not be a symlink. ``*.env`` files
+    are opened with ``O_NOFOLLOW`` and must be regular files, owned by the
     current user, and mode 0600.
     """
     directory = directory.resolve()
     if not directory.is_dir():
         raise ConfigError(f"config directory does not exist: {directory}")
-    dir_mode = directory.stat().st_mode
-    if dir_mode & (stat.S_IWGRP | stat.S_IWOTH):
+    dir_info = directory.stat()
+    if dir_info.st_uid != os.geteuid():
+        raise ConfigError("config directory must be owned by the current user")
+    if dir_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         raise ConfigError("config directory must not be group- or world-writable")
 
     config_path = directory / CONFIG_FILENAME
+    if config_path.is_symlink():
+        raise ConfigError(f"{CONFIG_FILENAME} must not be a symlink")
     if not config_path.is_file():
         raise ConfigError(f"missing {CONFIG_FILENAME} in config directory")
 
     try:
-        raw = tomllib.loads(config_path.read_text(encoding="utf-8"))
+        raw = tomllib.loads(_read_config_text(config_path))
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"invalid {CONFIG_FILENAME}") from exc
 
@@ -127,6 +132,21 @@ def load_config(directory: Path) -> AppConfig:
         openclaw = _parse_openclaw(raw.get("openclaw"), secrets)
 
     return AppConfig(backend=backend, grok_webhook=grok, openclaw=openclaw)
+
+
+def _read_config_text(path: Path) -> str:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        raise ConfigError(f"{path.name} must be a regular file in the config directory") from None
+    closer = fd
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            closer = -1
+            return handle.read()
+    finally:
+        if closer >= 0:
+            os.close(closer)
 
 
 def _load_secrets(directory: Path) -> dict[str, Secret]:
@@ -205,7 +225,7 @@ def _require_secret(secrets: Mapping[str, Secret], key: str) -> Secret:
 
 
 def _parse_url(url: str, *, what: str) -> tuple[ParseResult, str | None]:
-    if any(ch.isspace() or ord(ch) < 32 for ch in url):
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 0x7F for ch in url):
         raise ConfigError(f"{what} contains whitespace or control characters")
     try:
         parsed = urlparse(url)

@@ -114,6 +114,20 @@ webhook_url = "https://example.invalid/web hook"
     assert "example.invalid" not in str(exc.value)
 
 
+def test_url_rejects_del_character(tmp_path: Path) -> None:
+    # TOML unicode escape so the file is valid; the parsed URL contains DEL.
+    toml = (
+        'backend = "grok_webhook"\n\n'
+        "[grok_webhook]\n"
+        'webhook_url = "https://example.invalid/web\\u007Fhook"\n'
+    )
+    _write_dir(tmp_path, toml, "GROK_WEBHOOK_KEY=secret-value\n")
+    with pytest.raises(ConfigError, match="whitespace or control") as exc:
+        load_config(tmp_path)
+    assert "\x7f" not in str(exc.value)
+    assert "example.invalid" not in str(exc.value)
+
+
 def test_url_rejects_non_numeric_port(tmp_path: Path) -> None:
     toml = """backend = "grok_webhook"
 
@@ -232,6 +246,25 @@ def test_config_dir_must_not_be_group_or_world_writable(tmp_path: Path) -> None:
     _write_dir(tmp_path, 'backend = "fake"\n')
     tmp_path.chmod(0o770)
     with pytest.raises(ConfigError, match="must not be group- or world-writable"):
+        load_config(tmp_path)
+
+
+def test_config_dir_must_be_owned_by_current_user(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_dir(tmp_path, 'backend = "fake"\n')
+    other = 0 if os.geteuid() != 0 else 1
+    monkeypatch.setattr(os, "geteuid", lambda: other)
+    with pytest.raises(ConfigError, match="owned by the current user"):
+        load_config(tmp_path)
+
+
+def test_config_toml_symlink_is_rejected(tmp_path: Path) -> None:
+    tmp_path.chmod(0o700)
+    real = tmp_path / "real.toml"
+    real.write_text('backend = "fake"\n', encoding="utf-8")
+    (tmp_path / "config.toml").symlink_to(real)
+    with pytest.raises(ConfigError, match="must not be a symlink"):
         load_config(tmp_path)
 
 
