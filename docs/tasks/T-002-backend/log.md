@@ -147,3 +147,16 @@
     before the 90 s core deadline (`supports_late_reply = False`); those
     adapters cover the deadline with `on_failure(..., timeout)`.
 
+- Codex review (eleventh pass):
+  - P2: `emit_reply`, `emit_failure`, and a gate timeout keep the
+    request in the flushing count until the callback returns or is
+    abandoned, so overlapping submits still hit the pending limit.
+  - P2: adapters that set `supports_late_reply = False` must also set
+    `adapter_timeout_s`; the suite leaves a request unanswered, advances
+    the injected clock, and asserts `on_failure(..., timeout)` with no
+    harness-injected failure. FakeBackend covers this with a second
+    contract class. `FakeServer.accept` honours both the injected clock
+    and wall time.
+  - P3: a quoted env credential with trailing content (including a
+    comment that itself contains quotes) is rejected.
+

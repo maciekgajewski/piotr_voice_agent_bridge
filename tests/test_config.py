@@ -295,6 +295,12 @@ def test_quoted_env_value_may_contain_hash(tmp_path: Path) -> None:
     assert config.grok_webhook.api_key.get_secret_value() == "secret#value"
 
 
+def test_quoted_secret_with_trailing_comment_is_rejected(tmp_path: Path) -> None:
+    _write_dir(tmp_path, GROK_TOML, 'GROK_WEBHOOK_KEY="example" # for "voice"\n')
+    with pytest.raises(ConfigError, match="trailing content"):
+        load_config(tmp_path)
+
+
 def test_unterminated_quoted_secret_is_rejected(tmp_path: Path) -> None:
     _write_dir(tmp_path, GROK_TOML, 'GROK_WEBHOOK_KEY="secret-value\n')
     with pytest.raises(ConfigError, match="unterminated quoted value"):

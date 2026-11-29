@@ -38,6 +38,39 @@ class TestFakeBackendContract(BackendContractSuite):
         return make_fake_harness(on_reply, on_failure, reply_text, pending_limit=pending_limit)
 
 
+class TestFakeBackendTimeoutContract(BackendContractSuite):
+    """Variant that expires like the planned openclaw adapter."""
+
+    __test__ = True
+    supports_late_reply = False
+    adapter_timeout_s = 85.0
+
+    def make_harness(
+        self,
+        on_reply: ReplyCallback,
+        on_failure: FailureCallback,
+        reply_text: str,
+        *,
+        pending_limit: int = 32,
+    ) -> BackendHarness:
+        timeout_s = self.adapter_timeout_s
+        assert timeout_s is not None
+        server = FakeServer(gate_open=False, gate_timeout_s=timeout_s)
+        backend = FakeBackend(
+            on_reply,
+            on_failure,
+            reply_text=reply_text,
+            server=server,
+            pending_limit=pending_limit,
+        )
+        return BackendHarness(
+            backend=backend,
+            server=backend.server,
+            emit_reply=backend.emit_reply,
+            emit_failure=backend.emit_failure,
+        )
+
+
 def test_build_backend_selects_fake() -> None:
     on_reply, on_failure, collected = collect_events()
     backend = build_backend(AppConfig(backend="fake"), on_reply, on_failure)
@@ -133,6 +166,60 @@ def test_emit_replies_stops_if_a_callback_closes() -> None:
     backend.server.wait_received(2)
     backend.emit_replies()
     assert len(delivered) == 1
+
+
+def test_pending_limit_includes_in_flight_flush() -> None:
+    on_reply, on_failure, _collected = collect_events()
+    started = threading.Event()
+    release = threading.Event()
+
+    def pause() -> None:
+        started.set()
+        release.wait(timeout=2)
+
+    backend = FakeBackend(on_reply, on_failure, pending_limit=1)
+    backend._before_callback = pause
+    backend.submit(sample_utterance("utt-1"))
+    backend.server.wait_received(1)
+    thread = threading.Thread(target=lambda: backend.emit_reply("utt-1", "x"), daemon=True)
+    thread.start()
+    assert started.wait(timeout=1)
+    try:
+        backend.submit(sample_utterance("utt-2"))
+    except BackendRefused:
+        pass
+    else:
+        raise AssertionError("a reply being delivered must still count toward the limit")
+    release.set()
+    thread.join(timeout=1)
+    backend.close()
+
+
+def test_pending_limit_includes_in_flight_failure_flush() -> None:
+    on_reply, on_failure, _collected = collect_events()
+    started = threading.Event()
+    release = threading.Event()
+
+    def pause() -> None:
+        started.set()
+        release.wait(timeout=2)
+
+    backend = FakeBackend(on_reply, on_failure, pending_limit=1)
+    backend._before_callback = pause
+    backend.submit(sample_utterance("utt-1"))
+    backend.server.wait_received(1)
+    thread = threading.Thread(target=lambda: backend.emit_failure("utt-1", "timeout"), daemon=True)
+    thread.start()
+    assert started.wait(timeout=1)
+    try:
+        backend.submit(sample_utterance("utt-2"))
+    except BackendRefused:
+        pass
+    else:
+        raise AssertionError("a failure being delivered must still count toward the limit")
+    release.set()
+    thread.join(timeout=1)
+    backend.close()
 
 
 def test_pending_limit_includes_in_flight_transport() -> None:

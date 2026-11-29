@@ -90,15 +90,35 @@ class FakeServer:
 
     def __init__(self, *, gate_open: bool = True, gate_timeout_s: float = 5.0) -> None:
         self.received: list[Utterance] = []
+        self.gate_timeout_s = gate_timeout_s
         self.gate = Gate(timeout_s=gate_timeout_s, start_open=gate_open)
         self.clock = TestClock()
         self._lock = threading.Lock()
         self._worker_errors: list[BaseException] = []
 
     def accept(self, utterance: Utterance) -> Literal["opened", "shutdown", "timeout"]:
-        """Hold the request until the gate opens, then record the payload."""
+        """Hold the request until the gate opens, shuts down, or the deadline elapses.
+
+        The deadline follows both the injected clock and wall time, so tests can
+        expire a request by advancing ``clock`` without sleeping the timeout.
+        """
+        del utterance
         try:
-            return self.gate.wait()
+            clock_deadline = self.clock.now + self.gate_timeout_s
+            wall_deadline = time.monotonic() + self.gate_timeout_s
+            while True:
+                remaining = min(
+                    0.02,
+                    clock_deadline - self.clock.now,
+                    wall_deadline - time.monotonic(),
+                )
+                if remaining <= 0:
+                    return "timeout"
+                result = self.gate.wait(timeout_s=remaining)
+                if result != "timeout":
+                    return result
+                if self.clock.now >= clock_deadline or time.monotonic() >= wall_deadline:
+                    return "timeout"
         except BaseException as exc:
             self.record_worker_error(exc)
             return "shutdown"

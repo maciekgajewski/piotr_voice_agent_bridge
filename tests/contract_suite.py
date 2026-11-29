@@ -146,8 +146,10 @@ class BackendContractSuite:
     __test__ = False
     reply_text = DEFAULT_REPLY_TEXT
     # Adapters that time out before the 90 s core deadline (openclaw)
-    # should set this to False and cover that timeout via on_failure.
+    # should set this to False, set adapter_timeout_s, and cover that
+    # deadline with test_unanswered_request_times_out.
     supports_late_reply = True
+    adapter_timeout_s: float | None = None
 
     def make_harness(
         self,
@@ -247,6 +249,20 @@ class BackendContractSuite:
             assert collected.reply_at, "a late reply must still invoke the callback"
             assert collected.reply_at[0] > FALLBACK_S, "callback time must be past the fallback"
             assert collected.replies == [("utt-1", self.reply_text)]
+
+    def test_unanswered_request_times_out(self) -> None:
+        if self.supports_late_reply:
+            pytest.skip("late-reply adapters keep the request open past the core deadline")
+        if self.adapter_timeout_s is None:
+            raise AssertionError("adapters that opt out of late replies must set adapter_timeout_s")
+        with self._running() as (harness, collected):
+            run_submit(harness.backend, sample_utterance())
+            harness.server.clock.advance(self.adapter_timeout_s + 0.1)
+            collected.wait_failures(1)
+            assert collected.failures == [("utt-1", "timeout")], (
+                "an unanswered request must time out without a harness-injected failure"
+            )
+            assert collected.replies == []
 
     def test_history_and_speaker_reach_the_transport(self) -> None:
         with self._running() as (harness, collected):

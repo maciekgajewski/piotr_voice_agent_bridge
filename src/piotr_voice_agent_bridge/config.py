@@ -202,22 +202,24 @@ def _parse_env_file(path: Path, content: str) -> dict[str, str]:
         if key not in _SECRET_KEYS:
             continue
         stripped = raw_value.strip()
-        quoted = len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in {"'", '"'}
-        if stripped[:1] in {"'", '"'} and not quoted:
-            raise ConfigError(f"{path.name}:{line_no} has an unterminated quoted value")
-        if not quoted and "#" in stripped:
-            raise ConfigError(f"{path.name}:{line_no} has an inline comment")
-        value = _unquote_env_value(stripped)
+        if stripped[:1] in {"'", '"'}:
+            quote = stripped[0]
+            end = stripped.find(quote, 1)
+            if end < 0:
+                raise ConfigError(f"{path.name}:{line_no} has an unterminated quoted value")
+            if stripped[end + 1 :].strip():
+                raise ConfigError(
+                    f"{path.name}:{line_no} has trailing content after a quoted value"
+                )
+            value = stripped[1:end]
+        else:
+            if "#" in stripped:
+                raise ConfigError(f"{path.name}:{line_no} has an inline comment")
+            value = stripped
         if key in values:
             raise ConfigError(f"{path.name}: duplicate key {key}")
         values[key] = value
     return values
-
-
-def _unquote_env_value(value: str) -> str:
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
-        return value[1:-1]
-    return value
 
 
 def _require_secret(secrets: Mapping[str, Secret], key: str) -> Secret:

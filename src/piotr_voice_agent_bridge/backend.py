@@ -148,7 +148,19 @@ class FakeBackend:
                 self.server.record_received(utterance)
                 return
             if result == "timeout":
-                self._invoke(self._on_failure, utterance.utterance_id, "timeout")
+                with self._lock:
+                    if self._closed or self._close_returned:
+                        self._inflight -= 1
+                        released = True
+                        return
+                    self._flushing += 1
+                    self._inflight -= 1
+                    released = True
+                try:
+                    self._invoke(self._on_failure, utterance.utterance_id, "timeout")
+                finally:
+                    with self._lock:
+                        self._flushing -= 1
         finally:
             with self._lock:
                 if not released:
@@ -174,7 +186,12 @@ class FakeBackend:
             if self._closed or utterance_id not in self._pending:
                 return
             self._pending.remove(utterance_id)
-        self._invoke(self._on_reply, utterance_id, text)
+            self._flushing += 1
+        try:
+            self._invoke(self._on_reply, utterance_id, text)
+        finally:
+            with self._lock:
+                self._flushing -= 1
 
     def emit_failure(self, utterance_id: str, kind: FailureKind, *, after_s: float = 0) -> None:
         if after_s:
@@ -184,7 +201,12 @@ class FakeBackend:
             if self._closed or utterance_id not in self._pending:
                 return
             self._pending.remove(utterance_id)
-        self._invoke(self._on_failure, utterance_id, kind)
+            self._flushing += 1
+        try:
+            self._invoke(self._on_failure, utterance_id, kind)
+        finally:
+            with self._lock:
+                self._flushing -= 1
 
     def emit_replies(self, *, after_s: float = 0) -> None:
         """Release every pending reply. Used by tests that flush the queue."""
