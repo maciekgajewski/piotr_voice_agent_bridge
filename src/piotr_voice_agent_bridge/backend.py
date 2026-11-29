@@ -101,6 +101,7 @@ class FakeBackend:
         self._closed = False
         self._lock = threading.RLock()
         self._close_returned = False
+        self._callback_depth = 0
         self._before_callback: Callable[[], None] | None = None
         self._workers: list[threading.Thread] = []
 
@@ -127,17 +128,21 @@ class FakeBackend:
             worker.start()
 
     def _accept(self, utterance: Utterance) -> None:
+        released = False
         try:
             result = self.server.accept(utterance)
+            record = False
             with self._lock:
                 self._in_transit.discard(utterance.utterance_id)
                 if self._closed or self._close_returned:
+                    self._inflight -= 1
+                    released = True
                     return
                 if result == "opened":
                     self._pending.append(utterance.utterance_id)
+                    self._inflight -= 1
+                    released = True
                     record = True
-                else:
-                    record = False
             if record:
                 self.server.record_received(utterance)
                 return
@@ -145,7 +150,8 @@ class FakeBackend:
                 self._invoke(self._on_failure, utterance.utterance_id, "timeout")
         finally:
             with self._lock:
-                self._inflight -= 1
+                if not released:
+                    self._inflight -= 1
 
     def _invoke(self, callback: Callable[..., None], *args: object) -> None:
         if self._before_callback is not None:
@@ -153,7 +159,11 @@ class FakeBackend:
         with self._lock:
             if self._close_returned:
                 return
-            callback(*args)
+            self._callback_depth += 1
+            try:
+                callback(*args)
+            finally:
+                self._callback_depth -= 1
 
     def emit_reply(self, utterance_id: str, text: str, *, after_s: float = 0) -> None:
         if after_s:
@@ -197,10 +207,9 @@ class FakeBackend:
             self._in_transit.clear()
             workers, self._workers = self._workers, []
         self.server.gate.shutdown()
-        # A timeout or reply callback may call close() on a worker thread;
-        # joining that thread (or holding the lock while joining others)
-        # would deadlock or raise RuntimeError.
-        if me not in workers:
+        # A reply or timeout callback may call close() while still holding
+        # the emit lock; do not join workers from a callback context.
+        if self._callback_depth == 0 and me not in workers:
             for worker in workers:
                 if worker is not me:
                     worker.join(timeout=1.0)

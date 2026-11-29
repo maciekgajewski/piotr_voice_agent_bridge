@@ -203,6 +203,8 @@ def _parse_env_file(path: Path, content: str) -> dict[str, str]:
             continue
         stripped = raw_value.strip()
         quoted = len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in {"'", '"'}
+        if stripped[:1] in {"'", '"'} and not quoted:
+            raise ConfigError(f"{path.name}:{line_no} has an unterminated quoted value")
         if not quoted and "#" in stripped:
             raise ConfigError(f"{path.name}:{line_no} has an inline comment")
         value = _unquote_env_value(stripped)

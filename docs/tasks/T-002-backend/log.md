@@ -132,3 +132,11 @@
   - P2: the late-reply test advances the injected `server.clock` before
     emit, and adapters are required to use that clock.
 
+- Codex review (ninth pass):
+  - P2: the in-flight slot is released in the same locked step that moves
+    a request to pending, before `record_received` exposes it.
+  - P2: `close()` skips worker joins from any callback context, not only
+    from worker threads.
+  - P3: unterminated quoted values in `.env` files are rejected without
+    echoing the secret.
+
