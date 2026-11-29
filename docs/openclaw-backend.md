@@ -78,6 +78,18 @@ explicitly for a loopback-only listener.
 }
 ```
 
+If the effective Gateway port is not `18789` (because `--port`,
+`OPENCLAW_GATEWAY_PORT`, or a named-profile default took
+precedence, or `gateway.port` is set to something else), set
+`openclaw.base_url` in the host `config.toml` to the matching
+loopback chat-completions URL. Only `127.0.0.1` or `::1`, http or
+https, are allowed.
+
+```toml
+[openclaw]
+base_url = "http://127.0.0.1:<port>/v1/chat/completions"
+```
+
 Sources: [Gateway configuration](https://docs.openclaw.ai/gateway/config-gateway)
 (`port` and `bind` field details; OpenAI-compatible endpoints).
 Source comments and defaults:
@@ -119,8 +131,11 @@ reads `$OPENCLAW_CONFIG_PATH`; see their
 [config basics](https://docs.openclaw.ai/help/faq/config-basics)).
 
 ```bash
-openclaw agents add voice --workspace <workspace>
+openclaw agents add voice --workspace "<workspace>"
 ```
+
+Quote the `<workspace>` placeholder so the shell does not treat it
+as a redirect. Replace it with the intended workspace path.
 
 Non-interactive `agents add` requires a name and, unless `--role` is
 supplied, `--workspace`. Then set:
@@ -190,8 +205,9 @@ To generate and configure a persistent token:
 openclaw doctor --generate-gateway-token
 ```
 
-Restart the Gateway, then reveal the token on the Gateway host in an
-interactive terminal (the command refuses redirected or piped output):
+Restart the Gateway, then reveal the token on the Gateway host only
+in a private interactive terminal (the command refuses redirected
+or piped output). Never paste the token into chat or logs:
 
 ```bash
 openclaw gateway auth-token --show
