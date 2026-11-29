@@ -30,7 +30,10 @@ agent, and store the credential). They are not tasks in this repo.
   - a reply that races with close is not spoken.
 - Later: a synchronous ``BackendError`` fallback still runs on the hub
   event consumer, which can delay ``release`` for other satellites.
-  Dispatch that fallback separately.
+  Dispatch that fallback separately. If the hub disconnects after a
+  ``speak`` send but before ``wait_reply()``, ``close()`` can drop a
+  already-resolved acknowledgement and ``wait_reply()`` then raises
+  ``RuntimeError``; keep the future with the caller across send and ack.
 - Later: the production ``speak`` path records thread ids in an unbounded
   list used only by a test; observe the thread in the test instead. The
   CLI should send logs to stdout to match the logging contract. The close-

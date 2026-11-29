@@ -105,3 +105,10 @@
   ``BackendError`` fallback on the event consumer (already carried
   forward). Deferred P3s: the close-race test still copies
   ``Handoff.submit``; the speak thread-id list; CLI logs to stdout.
+
+- Codex review session ``01a2286e-c990-7a42-a267-2d1d7dbd9b72`` (round 2,
+  last). No P1s. Deferred the remaining P2s: the synchronous
+  ``BackendError`` fallback on the event consumer, and the
+  ``wait_reply()``/``close()`` race that can drop an already-resolved
+  acknowledgement. Deferred the same P3s as round 1. No third review
+  round.
