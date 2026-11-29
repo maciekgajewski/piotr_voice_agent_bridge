@@ -1,0 +1,457 @@
+"""Bridge core: consume the hub, submit utterances, speak replies, apply guards."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import queue
+import threading
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from piotr_voice_agent_bridge.backend import Backend, BackendError, FailureKind
+from piotr_voice_agent_bridge.clock import Clock, SystemClock
+from piotr_voice_agent_bridge.config import DEFAULT_HUB_URL
+from piotr_voice_agent_bridge.hub_client import COMMAND_REPLY_TIMEOUT_S, HubClient
+from piotr_voice_agent_bridge.utterance import HistoryTurn, Utterance
+
+logger = logging.getLogger(__name__)
+
+DEDUPE_WINDOW_S = 3.0
+HISTORY_TURNS = 6
+HISTORY_TTL_S = 5 * 60
+FALLBACK_S = 90.0
+BUSY_RETRY_S = 1.0
+BUSY_RETRY_FOR_S = 20.0
+SUBMIT_RATE_PER_HOUR = 30
+RATE_WINDOW_S = 3600.0
+HANDOFF_LIMIT = 32
+RECONNECT_INITIAL_S = 1.0
+RECONNECT_MAX_S = 30.0
+FALLBACK_NO_REPLY = "Przepraszam, nie dostałem odpowiedzi."
+FALLBACK_FAILURE = "Nie mogę teraz połączyć się z asystentem."
+
+BackendFactory = Callable[
+    [Callable[[str, str], None], Callable[[str, FailureKind], None]],
+    Backend,
+]
+
+
+@dataclass
+class _ReplyItem:
+    utterance_id: str
+    text: str
+
+
+@dataclass
+class _FailureItem:
+    utterance_id: str
+    kind: FailureKind
+
+
+@dataclass
+class _Pending:
+    utterance: Utterance
+    fallback_spoken: bool = False
+    task: asyncio.Task[None] | None = None
+
+
+@dataclass
+class _SatelliteHistory:
+    turns: deque[HistoryTurn] = field(default_factory=deque)
+    last_turn_at: float = 0.0
+
+
+class Handoff:
+    """Bounded, non-blocking handoff from worker threads onto the event loop."""
+
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        handler: Callable[[_ReplyItem | _FailureItem], Any],
+        *,
+        limit: int = HANDOFF_LIMIT,
+    ) -> None:
+        self._loop = loop
+        self._handler = handler
+        self._queue: queue.Queue[_ReplyItem | _FailureItem] = queue.Queue(maxsize=limit)
+        self._closed = False
+        self._lock = threading.Lock()
+        self._drain_task: asyncio.Task[None] | None = None
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def closed(self) -> bool:
+        with self._lock:
+            return self._closed
+
+    def submit(self, item: _ReplyItem | _FailureItem) -> bool:
+        """Enqueue ``item``. Return False if closed or full (never blocks)."""
+        with self._lock:
+            if self._closed:
+                return False
+        try:
+            self._queue.put_nowait(item)
+        except queue.Full:
+            logger.warning("handoff full; dropping event for %s", _item_id(item))
+            return False
+        try:
+            self._loop.call_soon_threadsafe(self._ensure_drain)
+        except RuntimeError:
+            logger.warning("event loop closed; dropping event for %s", _item_id(item))
+            return False
+        return True
+
+    def _ensure_drain(self) -> None:
+        if self._drain_task is None or self._drain_task.done():
+            self._drain_task = self._loop.create_task(self._drain(), name="handoff-drain")
+
+    async def _drain(self) -> None:
+        while True:
+            try:
+                item = self._queue.get_nowait()
+            except queue.Empty:
+                return
+            if self.closed():
+                continue
+            await self._handler(item)
+
+
+def _item_id(item: _ReplyItem | _FailureItem) -> str:
+    return item.utterance_id
+
+
+class Bridge:
+    """The backend-agnostic core in design.md §3."""
+
+    def __init__(
+        self,
+        *,
+        hub_url: str = DEFAULT_HUB_URL,
+        backend_factory: BackendFactory,
+        clock: Clock | None = None,
+        handoff_limit: int = HANDOFF_LIMIT,
+    ) -> None:
+        self._hub_url = hub_url
+        self._backend_factory = backend_factory
+        self._clock: Clock = clock or SystemClock()
+        self._handoff_limit = handoff_limit
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._loop_thread_id: int | None = None
+        self._handoff: Handoff | None = None
+        self._backend: Backend | None = None
+        self._client: HubClient | None = None
+        self._closed = False
+        self._areas: dict[str, str] = {}
+        self._history: dict[str, _SatelliteHistory] = {}
+        self._recent_submits: deque[tuple[str, float]] = deque()
+        self._rate_times: deque[float] = deque()
+        self._pending: dict[str, _Pending] = {}
+        self._speak_thread_ids: list[int] = []
+
+    @property
+    def loop_thread_id(self) -> int | None:
+        """The thread that runs the event loop, once ``run`` has started."""
+        return self._loop_thread_id
+
+    @property
+    def speak_thread_ids(self) -> list[int]:
+        """Test helper: thread ids that executed a speak send."""
+        return list(self._speak_thread_ids)
+
+    async def run(self) -> None:
+        """Connect, serve, and reconnect until ``close``."""
+        self._loop = asyncio.get_running_loop()
+        self._loop_thread_id = threading.get_ident()
+        self._speak_thread_ids = []
+        self._handoff = Handoff(self._loop, self._on_handoff, limit=self._handoff_limit)
+        self._backend = self._backend_factory(self._on_reply, self._on_failure)
+        backoff = RECONNECT_INITIAL_S
+        try:
+            while not self._closed:
+                try:
+                    await self._connect_and_serve()
+                    backoff = RECONNECT_INITIAL_S
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    if self._closed:
+                        break
+                    logger.exception("hub session ended; reconnecting")
+                    await self._clock.sleep(backoff)
+                    backoff = min(backoff * 2, RECONNECT_MAX_S)
+        finally:
+            await self._shutdown()
+
+    async def close(self) -> None:
+        """Stop the core. Callbacks after this returns are ignored and not spoken."""
+        self._closed = True
+        if self._handoff is not None:
+            self._handoff.close()
+        if self._backend is not None:
+            self._backend.close()
+            self._backend = None
+        for pending in list(self._pending.values()):
+            if pending.task is not None:
+                pending.task.cancel()
+        self._pending.clear()
+        client, self._client = self._client, None
+        if client is not None:
+            await client.close()
+
+    def _on_reply(self, utterance_id: str, text: str) -> None:
+        if self._handoff is None:
+            return
+        self._handoff.submit(_ReplyItem(utterance_id, text))
+
+    def _on_failure(self, utterance_id: str, kind: FailureKind) -> None:
+        if self._handoff is None:
+            return
+        self._handoff.submit(_FailureItem(utterance_id, kind))
+
+    async def _connect_and_serve(self) -> None:
+        client = HubClient(self._hub_url)
+        await client.connect()
+        self._client = client
+        logger.info("connected to the hub")
+        try:
+            async for event in client.events():
+                if self._closed:
+                    return
+                typ = event.get("type")
+                if typ == "_disconnected":
+                    return
+                await self._handle_event(event)
+        finally:
+            if self._client is client:
+                self._client = None
+            await client.close()
+
+    async def _handle_event(self, event: dict[str, Any]) -> None:
+        typ = event.get("type")
+        satellite = event.get("satellite")
+        data = event.get("data")
+        if typ == "satellite" and isinstance(satellite, str) and isinstance(data, dict):
+            area = data.get("area")
+            if isinstance(area, str) and area:
+                self._areas[satellite] = area
+            return
+        if typ != "transcript_final":
+            return
+        if not isinstance(satellite, str) or not satellite or not isinstance(data, dict):
+            logger.warning("ignoring malformed transcript_final")
+            return
+        # Release first so the hub does not play its 30 s timeout cue.
+        await self._release(satellite)
+        utterance_id = data.get("utterance_id")
+        text = data.get("text")
+        follow_up = data.get("follow_up", False)
+        if not isinstance(utterance_id, str) or not utterance_id:
+            logger.warning("transcript_final missing utterance_id; released only")
+            return
+        if not isinstance(text, str) or not text:
+            logger.info("Satellite[%s] empty text; released only", satellite)
+            return
+        if not isinstance(follow_up, bool):
+            follow_up = False
+        speaker = _speaker_name(data.get("speaker"))
+        area = self._areas.get(satellite)
+        if area is None:
+            logger.warning("Satellite[%s] area unknown; released only", satellite)
+            return
+        now = self._clock.now
+        if self._is_duplicate(text, now):
+            logger.info(
+                "Satellite[%s] duplicate text within %.0fs; not submitted",
+                satellite,
+                DEDUPE_WINDOW_S,
+            )
+            return
+        if self._rate_limited(now):
+            logger.info("submit rate cap reached; not submitting %s", utterance_id)
+            return
+        history = self._history_for(satellite, now)
+        utterance = Utterance(
+            utterance_id=utterance_id,
+            satellite=satellite,
+            area=area,
+            text=text,
+            speaker=speaker,
+            follow_up=follow_up,
+            history=history,
+        )
+        if self._backend is None:
+            return
+        try:
+            self._backend.submit(utterance)
+        except BackendError:
+            logger.info("backend refused submit for %s; speaking failure fallback", utterance_id)
+            await self._speak_fallback(utterance, FALLBACK_FAILURE)
+            return
+        self._remember_submit(text, now)
+        self._rate_times.append(now)
+        pending = _Pending(utterance=utterance)
+        pending.task = asyncio.create_task(
+            self._silence_watch(utterance_id), name=f"fallback-{utterance_id}"
+        )
+        self._pending[utterance_id] = pending
+        logger.info("Satellite[%s] submitted %s", satellite, utterance_id)
+
+    async def _silence_watch(self, utterance_id: str) -> None:
+        try:
+            await self._clock.sleep(FALLBACK_S)
+        except asyncio.CancelledError:
+            return
+        pending = self._pending.get(utterance_id)
+        if pending is None or self._closed:
+            return
+        pending.fallback_spoken = True
+        logger.info("no reply for %s within %.0fs; speaking fallback", utterance_id, FALLBACK_S)
+        await self._speak_fallback(pending.utterance, FALLBACK_NO_REPLY)
+        self._pending.pop(utterance_id, None)
+
+    async def _on_handoff(self, item: _ReplyItem | _FailureItem) -> None:
+        if self._closed:
+            return
+        pending = self._pending.pop(item.utterance_id, None)
+        if pending is None:
+            logger.info("dropping late or unknown event for %s", item.utterance_id)
+            return
+        if pending.task is not None:
+            pending.task.cancel()
+        if pending.fallback_spoken:
+            logger.info("dropping late event for %s after fallback", item.utterance_id)
+            return
+        if isinstance(item, _FailureItem):
+            logger.info("backend failure %s for %s", item.kind, item.utterance_id)
+            await self._speak_fallback(pending.utterance, FALLBACK_FAILURE)
+            return
+        logger.info(
+            "Satellite[%s] speaking reply for %s",
+            pending.utterance.satellite,
+            item.utterance_id,
+        )
+        spoken = await self._speak(pending.utterance.satellite, item.text)
+        if spoken:
+            self._record_exchange(pending.utterance, item.text)
+
+    async def _speak_fallback(self, utterance: Utterance, text: str) -> None:
+        spoken = await self._speak(utterance.satellite, text)
+        if spoken:
+            self._record_exchange(utterance, text)
+
+    async def _release(self, satellite: str) -> None:
+        client = self._client
+        if client is None or self._closed:
+            return
+        try:
+            await client.send_command("release", satellite)
+        except Exception:
+            logger.warning("failed to send release for %s", satellite, exc_info=True)
+
+    async def _speak(self, satellite: str, text: str) -> bool:
+        """Send speak with listen_after, retrying busy for up to 20 s. Return True if acked."""
+        deadline = self._clock.now + BUSY_RETRY_FOR_S
+        first = True
+        while not self._closed:
+            if not first:
+                remaining = deadline - self._clock.now
+                if remaining <= 0:
+                    logger.warning("giving up speak to %s after busy retries", satellite)
+                    return False
+                await self._clock.sleep(min(BUSY_RETRY_S, remaining))
+                if self._closed:
+                    return False
+            first = False
+            client = self._client
+            if client is None:
+                await self._clock.sleep(BUSY_RETRY_S)
+                if self._clock.now >= deadline:
+                    logger.warning("giving up speak to %s; hub disconnected", satellite)
+                    return False
+                continue
+            try:
+                self._speak_thread_ids.append(threading.get_ident())
+                command_id = await client.send_command(
+                    "speak", satellite, {"text": text, "listen_after": True}
+                )
+                reply = await client.wait_reply(command_id, timeout_s=COMMAND_REPLY_TIMEOUT_S)
+            except Exception:
+                logger.warning(
+                    "speak to %s failed; will retry if time remains",
+                    satellite,
+                    exc_info=True,
+                )
+                continue
+            if reply.get("type") == "ack":
+                return True
+            code = None
+            data = reply.get("data")
+            if isinstance(data, dict):
+                code = data.get("code")
+            if code != "busy":
+                logger.warning("speak to %s error %s", satellite, code)
+                return False
+            logger.info("Satellite[%s] busy; retrying speak", satellite)
+        return False
+
+    def _is_duplicate(self, text: str, now: float) -> bool:
+        cutoff = now - DEDUPE_WINDOW_S
+        while self._recent_submits and self._recent_submits[0][1] < cutoff:
+            self._recent_submits.popleft()
+        return any(stored == text for stored, when in self._recent_submits if when >= cutoff)
+
+    def _remember_submit(self, text: str, now: float) -> None:
+        self._recent_submits.append((text, now))
+
+    def _rate_limited(self, now: float) -> bool:
+        cutoff = now - RATE_WINDOW_S
+        while self._rate_times and self._rate_times[0] < cutoff:
+            self._rate_times.popleft()
+        return len(self._rate_times) >= SUBMIT_RATE_PER_HOUR
+
+    def _history_for(self, satellite: str, now: float) -> tuple[HistoryTurn, ...]:
+        bucket = self._history.get(satellite)
+        if bucket is None:
+            return ()
+        if now - bucket.last_turn_at >= HISTORY_TTL_S:
+            del self._history[satellite]
+            return ()
+        return tuple(bucket.turns)
+
+    def _record_exchange(self, utterance: Utterance, reply_text: str) -> None:
+        if not reply_text:
+            return
+        now = self._clock.now
+        bucket = self._history.get(utterance.satellite)
+        if bucket is None or now - bucket.last_turn_at >= HISTORY_TTL_S:
+            bucket = _SatelliteHistory()
+            self._history[utterance.satellite] = bucket
+        bucket.turns.append(HistoryTurn(role="user", text=utterance.text))
+        bucket.turns.append(HistoryTurn(role="assistant", text=reply_text))
+        while len(bucket.turns) > HISTORY_TURNS:
+            bucket.turns.popleft()
+        bucket.last_turn_at = now
+
+    async def _shutdown(self) -> None:
+        if not self._closed:
+            await self.close()
+
+
+def _speaker_name(value: object) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        name = value.get("name")
+        if isinstance(name, str) and name:
+            return name
+    return None

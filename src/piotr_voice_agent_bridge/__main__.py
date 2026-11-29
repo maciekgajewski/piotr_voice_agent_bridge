@@ -1,0 +1,56 @@
+"""Run the bridge core against the configured backend and default hub."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import signal
+from pathlib import Path
+
+from piotr_voice_agent_bridge.backend import build_backend
+from piotr_voice_agent_bridge.config import load_config, production_config_dir
+from piotr_voice_agent_bridge.core import Bridge
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Voice hub agent bridge")
+    parser.add_argument(
+        "--config-dir",
+        type=Path,
+        default=None,
+        help="config directory (default: the production directory named in AGENTS.md)",
+    )
+    args = parser.parse_args(argv)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    directory = args.config_dir if args.config_dir is not None else production_config_dir()
+    config = load_config(directory)
+
+    async def run() -> None:
+        bridge = Bridge(
+            hub_url=config.hub.websocket_url,
+            backend_factory=lambda on_reply, on_failure: build_backend(
+                config, on_reply, on_failure
+            ),
+        )
+        task = asyncio.create_task(bridge.run(), name="bridge")
+        loop = asyncio.get_running_loop()
+        stopping = asyncio.Event()
+
+        def _stop() -> None:
+            stopping.set()
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, _stop)
+        await stopping.wait()
+        await bridge.close()
+        await task
+
+    asyncio.run(run())
+
+
+if __name__ == "__main__":
+    main()

@@ -5,6 +5,9 @@ description = "Pluggable agent bridge for piotr_voice_hub: speak replies to wake
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12,<3.13"
+dependencies = [
+    "websockets>=15,<16",
+]
 
 [dependency-groups]
 dev = [

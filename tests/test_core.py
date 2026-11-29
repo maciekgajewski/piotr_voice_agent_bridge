@@ -1,0 +1,442 @@
+"""Bridge core tests against a local fake hub and FakeBackend."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import threading
+import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+import pytest
+from fake_hub import FakeHub
+
+from piotr_voice_agent_bridge.backend import FakeBackend
+from piotr_voice_agent_bridge.core import (
+    BUSY_RETRY_FOR_S,
+    BUSY_RETRY_S,
+    DEDUPE_WINDOW_S,
+    FALLBACK_FAILURE,
+    FALLBACK_NO_REPLY,
+    FALLBACK_S,
+    HISTORY_TTL_S,
+    HISTORY_TURNS,
+    RATE_WINDOW_S,
+    SUBMIT_RATE_PER_HOUR,
+    Bridge,
+)
+from piotr_voice_agent_bridge.testing import TestClock
+
+SAT_A = "sat-a"
+SAT_B = "sat-b"
+AREA_A = "kitchen"
+AREA_B = "study"
+
+
+@asynccontextmanager
+async def running_bridge(
+    *,
+    handoff_limit: int = 32,
+    clock: TestClock | None = None,
+) -> AsyncIterator[tuple[Bridge, FakeHub, FakeBackend, TestClock]]:
+    clock = clock or TestClock()
+    hub = FakeHub()
+    await hub.start()
+    backend_holder: dict[str, FakeBackend] = {}
+
+    def factory(on_reply, on_failure) -> FakeBackend:
+        backend = FakeBackend(on_reply, on_failure)
+        backend_holder["backend"] = backend
+        return backend
+
+    bridge = Bridge(
+        hub_url=hub.url,
+        backend_factory=factory,
+        clock=clock,
+        handoff_limit=handoff_limit,
+    )
+    task = asyncio.create_task(bridge.run(), name="bridge-test")
+    try:
+        await hub.wait_connected()
+        yield bridge, hub, backend_holder["backend"], clock
+    finally:
+        await bridge.close()
+        await asyncio.wait_for(task, timeout=1.0)
+        await hub.aclose()
+
+
+def run(coro):  # type: ignore[no-untyped-def]
+    asyncio.run(coro)
+
+
+def test_release_then_submit_and_speak_listen_after() -> None:
+    async def body() -> None:
+        async with running_bridge() as (_bridge, hub, backend, _clock):
+            await hub.send_satellite(SAT_A, AREA_A)
+            await hub.send_transcript(
+                satellite=SAT_A, utterance_id="utt-1", text="jaka jest pogoda"
+            )
+            await hub.wait_command("release")
+            backend.server.wait_received(1)
+            submitted = backend.server.received[0]
+            assert submitted.utterance_id == "utt-1"
+            assert submitted.satellite == SAT_A
+            assert submitted.area == AREA_A
+            assert submitted.text == "jaka jest pogoda"
+            assert submitted.speaker == "Piotr"
+            assert submitted.follow_up is False
+            backend.emit_reply("utt-1", "Pada.")
+            speak = await hub.wait_command("speak")
+            assert speak["data"]["text"] == "Pada."
+            assert speak["data"]["listen_after"] is True
+
+    run(body())
+
+
+def test_dedupe_same_text_within_window() -> None:
+    async def body() -> None:
+        async with running_bridge() as (_bridge, hub, backend, _clock):
+            await hub.send_satellite(SAT_A, AREA_A)
+            await hub.send_satellite(SAT_B, AREA_B)
+            await hub.send_transcript(
+                satellite=SAT_A, utterance_id="utt-1", text="jaka jest pogoda"
+            )
+            await hub.send_transcript(
+                satellite=SAT_B, utterance_id="utt-2", text="jaka jest pogoda"
+            )
+            releases = await hub.wait_n("release", 2)
+            assert {item["satellite"] for item in releases} == {SAT_A, SAT_B}
+            backend.server.wait_received(1)
+            assert [item.utterance_id for item in backend.server.received] == ["utt-1"]
+
+    run(body())
+
+
+def test_same_text_after_dedupe_window_is_submitted() -> None:
+    async def body() -> None:
+        async with running_bridge() as (_bridge, hub, backend, clock):
+            await hub.send_satellite(SAT_A, AREA_A)
+            await hub.send_transcript(
+                satellite=SAT_A, utterance_id="utt-1", text="jaka jest pogoda"
+            )
+            await hub.wait_command("release")
+            backend.server.wait_received(1)
+            clock.advance(DEDUPE_WINDOW_S + 0.1)
+            await hub.send_transcript(
+                satellite=SAT_A, utterance_id="utt-2", text="jaka jest pogoda"
+            )
+            await hub.wait_n("release", 2)
+            backend.server.wait_received(2)
+            assert [item.utterance_id for item in backend.server.received] == ["utt-1", "utt-2"]
+
+    run(body())
+
+
+def test_history_keeps_six_turns_and_expires() -> None:
+    async def body() -> None:
+        async with running_bridge() as (_bridge, hub, backend, clock):
+            await hub.send_satellite(SAT_A, AREA_A)
+            for index in range(4):
+                uid = f"utt-{index}"
+                await hub.send_transcript(
+                    satellite=SAT_A, utterance_id=uid, text=f"pytanie {index}"
+                )
+                await hub.wait_n("release", index + 1)
+                backend.server.wait_received(index + 1)
+                backend.emit_reply(uid, f"odpowiedz {index}")
+                await hub.wait_n("speak", index + 1)
+                await asyncio.sleep(0.05)
+            # Four exchanges = 8 turns recorded, cap is 6, so the first two were dropped.
+            await hub.send_transcript(satellite=SAT_A, utterance_id="utt-later", text="jeszcze")
+            await hub.wait_n("release", 5)
+            backend.server.wait_received(5)
+            later = backend.server.received[-1]
+            assert later.utterance_id == "utt-later"
+            assert len(later.history) == HISTORY_TURNS
+            assert later.history[0].role == "user"
+            assert later.history[0].text == "pytanie 1"
+            assert later.history[-1].role == "assistant"
+            assert later.history[-1].text == "odpowiedz 3"
+
+            clock.advance(HISTORY_TTL_S + 0.1)
+            await hub.send_transcript(
+                satellite=SAT_A, utterance_id="utt-expired", text="po przerwie"
+            )
+            await hub.wait_n("release", 6)
+            backend.server.wait_received(6)
+            assert backend.server.received[-1].history == ()
+
+    run(body())
+
+
+def test_on_failure_speaks_immediate_fallback() -> None:
+    async def body() -> None:
+        async with running_bridge() as (_bridge, hub, backend, _clock):
+            await hub.send_satellite(SAT_A, AREA_A)
+            await hub.send_transcript(
+                satellite=SAT_A, utterance_id="utt-1", text="jaka jest pogoda"
+            )
+            await hub.wait_command("release")
+            backend.server.wait_received(1)
+            backend.emit_failure("utt-1", "unreachable")
+            speak = await hub.wait_command("speak")
+            assert speak["data"]["text"] == FALLBACK_FAILURE
+            assert speak["data"]["listen_after"] is True
+
+    run(body())
+
+
+def test_silence_fallback_and_late_reply_not_spoken() -> None:
+    async def body() -> None:
+        async with running_bridge() as (_bridge, hub, backend, clock):
+            await hub.send_satellite(SAT_A, AREA_A)
+            await hub.send_transcript(
+                satellite=SAT_A, utterance_id="utt-1", text="jaka jest pogoda"
+            )
+            await hub.wait_command("release")
+            backend.server.wait_received(1)
+            clock.advance(FALLBACK_S + 0.1)
+            speak = await hub.wait_command("speak")
+            assert speak["data"]["text"] == FALLBACK_NO_REPLY
+            backend.emit_reply("utt-1", "Pada.")
+            await asyncio.sleep(0.05)
+            assert [item["data"]["text"] for item in hub.commands_of("speak")] == [
+                FALLBACK_NO_REPLY
+            ]
+
+    run(body())
+
+
+def test_busy_retry_then_ack() -> None:
+    async def body() -> None:
+        async with running_bridge() as (_bridge, hub, backend, clock):
+            hub.set_speak_mode("busy_then_ack", busy_times=1)
+            await hub.send_satellite(SAT_A, AREA_A)
+            await hub.send_transcript(
+                satellite=SAT_A, utterance_id="utt-1", text="jaka jest pogoda"
+            )
+            await hub.wait_command("release")
+            backend.server.wait_received(1)
+            backend.emit_reply("utt-1", "Pada.")
+            await hub.wait_n("speak", 1)
+            await asyncio.sleep(0.05)
+            clock.advance(1.0)
+            speaks = await hub.wait_n("speak", 2)
+            assert speaks[0]["data"]["text"] == "Pada."
+            assert speaks[1]["data"]["text"] == "Pada."
+
+    run(body())
+
+
+def test_busy_for_twenty_seconds_drops_reply() -> None:
+    async def body() -> None:
+        async with running_bridge() as (_bridge, hub, backend, clock):
+            hub.set_speak_mode("busy")
+            await hub.send_satellite(SAT_A, AREA_A)
+            await hub.send_transcript(
+                satellite=SAT_A, utterance_id="utt-1", text="jaka jest pogoda"
+            )
+            await hub.wait_command("release")
+            backend.server.wait_received(1)
+            backend.emit_reply("utt-1", "Pada.")
+            await hub.wait_command("speak")
+            await asyncio.sleep(0.05)
+            clock.advance(BUSY_RETRY_S)
+            await hub.wait_n("speak", 2)
+            clock.advance(BUSY_RETRY_FOR_S)
+            await asyncio.sleep(0.05)
+            # First attempt plus a retry, all busy; no later success with a different text.
+            assert all(item["data"]["text"] == "Pada." for item in hub.commands_of("speak"))
+            assert len(hub.commands_of("speak")) >= 2
+
+    run(body())
+
+
+def test_rate_cap_skips_submit_but_still_releases() -> None:
+    async def body() -> None:
+        async with running_bridge() as (_bridge, hub, backend, clock):
+            await hub.send_satellite(SAT_A, AREA_A)
+            for index in range(SUBMIT_RATE_PER_HOUR):
+                uid = f"utt-{index}"
+                await hub.send_transcript(
+                    satellite=SAT_A, utterance_id=uid, text=f"pytanie {index}"
+                )
+                await hub.wait_n("release", index + 1)
+                backend.server.wait_received(index + 1)
+                backend.emit_failure(uid, "timeout")
+                await hub.wait_n("speak", index + 1)
+                await asyncio.sleep(0.05)
+            await hub.send_transcript(satellite=SAT_A, utterance_id="utt-over", text="za duzo")
+            await hub.wait_n("release", SUBMIT_RATE_PER_HOUR + 1)
+            await asyncio.sleep(0.05)
+            assert all(item.utterance_id != "utt-over" for item in backend.server.received)
+            clock.advance(RATE_WINDOW_S + 0.1)
+            await hub.send_transcript(satellite=SAT_A, utterance_id="utt-later", text="po godzinie")
+            await hub.wait_n("release", SUBMIT_RATE_PER_HOUR + 2)
+            backend.server.wait_received(SUBMIT_RATE_PER_HOUR + 1)
+            assert backend.server.received[-1].utterance_id == "utt-later"
+
+    run(body())
+
+
+def test_reconnects_after_drop() -> None:
+    async def body() -> None:
+        async with running_bridge() as (_bridge, hub, backend, clock):
+            await hub.send_satellite(SAT_A, AREA_A)
+            await hub.drop_client()
+            clock.advance(1.0)
+            await hub.wait_connected()
+            await hub.send_satellite(SAT_A, AREA_A)
+            await hub.send_transcript(
+                satellite=SAT_A, utterance_id="utt-1", text="jaka jest pogoda"
+            )
+            await hub.wait_command("release")
+            backend.server.wait_received(1)
+            assert backend.server.received[0].utterance_id == "utt-1"
+
+    run(body())
+
+
+def test_worker_callback_is_marshalled_onto_the_loop() -> None:
+    async def body() -> None:
+        async with running_bridge() as (bridge, hub, backend, _clock):
+            await hub.send_satellite(SAT_A, AREA_A)
+            await hub.send_transcript(
+                satellite=SAT_A, utterance_id="utt-1", text="jaka jest pogoda"
+            )
+            await hub.wait_command("release")
+            backend.server.wait_received(1)
+            worker = threading.Thread(
+                target=lambda: backend.emit_reply("utt-1", "Pada."), daemon=True
+            )
+            worker.start()
+            await hub.wait_command("speak")
+            worker.join(timeout=1)
+            assert bridge.loop_thread_id is not None
+            assert bridge.speak_thread_ids == [bridge.loop_thread_id]
+
+    run(body())
+
+
+def test_full_handoff_drops_and_does_not_block(caplog: pytest.LogCaptureFixture) -> None:
+    async def body() -> None:
+        caplog.set_level(logging.WARNING)
+        # Pause the loop long enough to fill the handoff, then emit from a worker.
+        async with running_bridge(handoff_limit=1) as (bridge, hub, backend, _clock):
+            await hub.send_satellite(SAT_A, AREA_A)
+            await hub.send_transcript(satellite=SAT_A, utterance_id="utt-1", text="pierwsza")
+            await hub.wait_command("release")
+            backend.server.wait_received(1)
+            await hub.send_transcript(satellite=SAT_A, utterance_id="utt-2", text="druga")
+            await hub.wait_n("release", 2)
+            backend.server.wait_received(2)
+            assert bridge._handoff is not None
+            # Hold the drain so the one queue slot stays occupied.
+            bridge._handoff._ensure_drain = lambda: None
+            elapsed_holder: dict[str, float] = {}
+
+            def flood() -> None:
+                backend.emit_reply("utt-1", "Pierwsza.")
+                t0 = time.monotonic()
+                backend.emit_reply("utt-2", "Druga.")
+                elapsed_holder["elapsed"] = time.monotonic() - t0
+
+            thread = threading.Thread(target=flood, daemon=True)
+            thread.start()
+            thread.join(timeout=1)
+            assert elapsed_holder["elapsed"] < 0.5
+            assert any("handoff full" in rec.getMessage() for rec in caplog.records)
+            # Drop the queued item by closing; the dropped one must never be spoken.
+            await bridge.close()
+            await asyncio.sleep(0.05)
+            assert hub.commands_of("speak") == []
+
+    run(body())
+
+
+def test_callbacks_after_close_are_ignored() -> None:
+    async def body() -> None:
+        async with running_bridge() as (bridge, hub, backend, _clock):
+            await hub.send_satellite(SAT_A, AREA_A)
+            await hub.send_transcript(
+                satellite=SAT_A, utterance_id="utt-1", text="jaka jest pogoda"
+            )
+            await hub.wait_command("release")
+            backend.server.wait_received(1)
+            await bridge.close()
+            backend.emit_reply("utt-1", "Pada.")
+            await asyncio.sleep(0.05)
+            assert hub.commands_of("speak") == []
+
+    run(body())
+
+
+def test_reply_racing_with_close_is_not_spoken() -> None:
+    async def body() -> None:
+        async with running_bridge() as (bridge, hub, backend, _clock):
+            await hub.send_satellite(SAT_A, AREA_A)
+            await hub.send_transcript(
+                satellite=SAT_A, utterance_id="utt-1", text="jaka jest pogoda"
+            )
+            await hub.wait_command("release")
+            backend.server.wait_received(1)
+            stall = asyncio.Event()
+            original = bridge._on_handoff
+
+            async def blocking(item):  # type: ignore[no-untyped-def]
+                await stall.wait()
+                await original(item)
+
+            assert bridge._handoff is not None
+            bridge._handoff._handler = blocking
+            backend.emit_reply("utt-1", "Pada.")
+            await asyncio.sleep(0.05)
+            await bridge.close()
+            stall.set()
+            await asyncio.sleep(0.05)
+            assert hub.commands_of("speak") == []
+
+    run(body())
+
+
+def test_secrets_are_never_logged(caplog: pytest.LogCaptureFixture, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    from piotr_voice_agent_bridge.config import load_config
+
+    secret = "super-secret-value-xyz"
+    caplog.set_level(logging.DEBUG)
+    tmp_path.chmod(0o700)
+    (tmp_path / "config.toml").write_text('backend = "fake"\n', encoding="utf-8")
+    env = tmp_path / "secrets.env"
+    env.write_text(f"GROK_WEBHOOK_KEY={secret}\n", encoding="utf-8")
+    env.chmod(0o600)
+
+    async def body() -> None:
+        async with running_bridge() as (_bridge, hub, backend, _clock):
+            # Loading config happens in this test; the core must not log the value
+            # even if a transcript happens to be processed afterwards.
+            load_config(tmp_path)
+            await hub.send_satellite(SAT_A, AREA_A)
+            await hub.send_transcript(
+                satellite=SAT_A, utterance_id="utt-1", text="jaka jest pogoda"
+            )
+            await hub.wait_command("release")
+            backend.server.wait_received(1)
+            backend.emit_reply("utt-1", "Pada.")
+            await hub.wait_command("speak")
+
+    run(body())
+    combined = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert secret not in combined
+
+
+def test_empty_text_is_released_not_submitted() -> None:
+    async def body() -> None:
+        async with running_bridge() as (_bridge, hub, backend, _clock):
+            await hub.send_satellite(SAT_A, AREA_A)
+            await hub.send_transcript(satellite=SAT_A, utterance_id="utt-1", text="")
+            await hub.wait_command("release")
+            await asyncio.sleep(0.05)
+            assert backend.server.received == []
+
+    run(body())

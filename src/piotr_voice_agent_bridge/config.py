@@ -15,12 +15,13 @@ import os
 import stat
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 from urllib.parse import ParseResult, urlparse
 
 CONFIG_FILENAME = "config.toml"
+DEFAULT_HUB_URL = "ws://127.0.0.1:8750/ws"
 BackendName = Literal["fake", "grok_webhook", "openclaw"]
 _SECRET_KEYS = frozenset(("GROK_WEBHOOK_KEY", "OPENCLAW_TOKEN"))
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
@@ -70,10 +71,16 @@ class OpenclawSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class HubSettings:
+    websocket_url: str
+
+
+@dataclass(frozen=True, slots=True)
 class AppConfig:
     backend: BackendName
     grok_webhook: GrokWebhookSettings | None = None
     openclaw: OpenclawSettings | None = None
+    hub: HubSettings = field(default_factory=lambda: HubSettings(websocket_url=DEFAULT_HUB_URL))
 
 
 def production_config_dir() -> Path:
@@ -131,7 +138,8 @@ def load_config(directory: Path) -> AppConfig:
     elif backend == "openclaw":
         openclaw = _parse_openclaw(raw.get("openclaw"), secrets)
 
-    return AppConfig(backend=backend, grok_webhook=grok, openclaw=openclaw)
+    hub = _parse_hub(raw.get("hub"))
+    return AppConfig(backend=backend, grok_webhook=grok, openclaw=openclaw, hub=hub)
 
 
 def _read_config_text(path: Path) -> str:
@@ -226,6 +234,35 @@ def _require_secret(secrets: Mapping[str, Secret], key: str) -> Secret:
     if key not in secrets:
         raise ConfigError(f"missing secret {key}")
     return secrets[key]
+
+
+def _parse_hub(section: object) -> HubSettings:
+    if section is None:
+        return HubSettings(websocket_url=DEFAULT_HUB_URL)
+    if not isinstance(section, dict):
+        raise ConfigError("hub settings must be a table")
+    raw_url = section.get("websocket_url", DEFAULT_HUB_URL)
+    if not isinstance(raw_url, str) or not raw_url:
+        raise ConfigError("hub.websocket_url must be a non-empty string")
+    return HubSettings(websocket_url=_parse_hub_url(raw_url))
+
+
+def _parse_hub_url(url: str) -> str:
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 0x7F for ch in url):
+        raise ConfigError("hub.websocket_url contains whitespace or control characters")
+    try:
+        parsed = urlparse(url)
+        _ = parsed.port
+        hostname = parsed.hostname
+    except ValueError:
+        raise ConfigError("hub.websocket_url is not a valid URL") from None
+    if parsed.username is not None or parsed.password is not None:
+        raise ConfigError("hub.websocket_url must not include userinfo")
+    if parsed.scheme not in {"ws", "wss"} or hostname not in _LOOPBACK_HOSTS:
+        raise ConfigError("hub.websocket_url must be a loopback ws or wss URL")
+    if not parsed.path:
+        raise ConfigError("hub.websocket_url must include a path")
+    return url
 
 
 def _parse_url(url: str, *, what: str) -> tuple[ParseResult, str | None]:
