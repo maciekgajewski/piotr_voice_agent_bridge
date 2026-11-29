@@ -15,6 +15,7 @@ from __future__ import annotations
 import http.client
 import json
 import logging
+import socket
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -61,6 +62,29 @@ class WallClock:
 
 class _OversizeReply(Exception):
     """The HTTP body exceeded the bound; map to refused."""
+
+
+def _abort_connections(holders: list[http.client.HTTPConnection]) -> None:
+    """Force pending HTTP I/O to fail so a cancelled worker can exit."""
+    for conn in list(holders):
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.settimeout(0.01)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        try:
+            conn.close()
+        except OSError:
+            pass
 
 
 def messages_from_utterance(utterance: Utterance) -> list[dict[str, str]]:
@@ -143,7 +167,6 @@ def post_chat_completions(
     *,
     clock: Clock,
     conn_holder: list[http.client.HTTPConnection],
-    utterance_id: str,
     max_body: int = _MAX_REPLY_BODY,
 ) -> tuple[int, bytes]:
     """POST once and return ``(status, body)``.
@@ -160,7 +183,6 @@ def post_chat_completions(
         "Content-Length": str(len(body)),
         "Host": f"{host}:{port}" if host != "::1" else f"[{host}]:{port}",
         "Connection": "close",
-        "X-Utterance-Id": utterance_id,
     }
     wall_deadline = time.monotonic() + max(deadline - clock.now, 0.0)
 
@@ -189,6 +211,8 @@ def post_chat_completions(
             conn.sock.settimeout(left)
         response = conn.getresponse()
         status = int(response.status)
+        if status != 200:
+            return status, b""
         raw = _read_body(response, max_body)
         return status, raw
     except TimeoutError:
@@ -342,6 +366,7 @@ class OpenclawBackend:
                 already = utterance.utterance_id in self._handled
                 if already:
                     handled = True
+                self._handled.discard(utterance.utterance_id)
             if not handled:
                 if not accepted and failure is None:
                     failure = "unreachable"
@@ -370,7 +395,6 @@ class OpenclawBackend:
                         clock_deadline,
                         clock=self._clock,
                         conn_holder=conn_holder,
-                        utterance_id=utterance.utterance_id,
                     )
                 )
             except BaseException as exc:
@@ -389,17 +413,13 @@ class OpenclawBackend:
 
         while not finished.wait(timeout=0.02):
             if self._abort.is_set() or expired():
-                for conn in list(conn_holder):
-                    try:
-                        conn.close()
-                    except OSError:
-                        pass
-                if not finished.wait(timeout=0.05):
-                    raise TimeoutError("openclaw POST timed out")
+                _abort_connections(conn_holder)
+                # Keep this request's slot charged until the HTTP thread
+                # exits; conn.close() alone may not interrupt a body read.
+                while not finished.wait(timeout=0.02):
+                    _abort_connections(conn_holder)
                 break
         if expired() or self._abort.is_set():
-            if finished.is_set() and result:
-                return result[0]
             raise TimeoutError("openclaw POST timed out")
         if errors:
             raise errors[0]
@@ -421,11 +441,7 @@ class OpenclawBackend:
             if time.monotonic() >= deadline:
                 return
             time.sleep(0.01)
-        for conn in holder:
-            try:
-                conn.close()
-            except OSError:
-                pass
+        _abort_connections(holder)
         self._invoke(self._on_failure, utterance_id, kind)
 
     def _invoke(self, callback: Callable[..., None], *args: object) -> None:
@@ -441,11 +457,7 @@ class OpenclawBackend:
             holders = [list(holder) for holder in self._connections.values()]
         self._abort.set()
         for holder in holders:
-            for conn in holder:
-                try:
-                    conn.close()
-                except OSError:
-                    pass
+            _abort_connections(holder)
         me = threading.current_thread()
         for worker in workers:
             if worker is not me:

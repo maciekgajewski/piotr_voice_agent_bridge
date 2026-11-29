@@ -47,6 +47,7 @@ class FakeOpenclawServer(FakeServer):
         self.oversize_length: int | None = None
         self.payloads: list[dict[str, object]] = []
         self._expected_ids: deque[str] = deque()
+        self._ids_by_text: dict[str, deque[str]] = {}
         self._holds: dict[str, _Hold] = {}
         self._last_authorization = ""
         self._http = _OpenclawHttpServer(self)
@@ -65,9 +66,12 @@ class FakeOpenclawServer(FakeServer):
         with self._lock:
             return self._last_authorization
 
-    def expect(self, utterance_id: str) -> None:
+    def expect(self, utterance_id: str, text: str | None = None) -> None:
         with self._lock:
-            self._expected_ids.append(utterance_id)
+            if text is not None:
+                self._ids_by_text.setdefault(text, deque()).append(utterance_id)
+            else:
+                self._expected_ids.append(utterance_id)
 
     def complete(self, utterance_id: str, status: int, body: bytes) -> None:
         with self._lock:
@@ -143,13 +147,11 @@ class _OpenclawHandler(BaseHTTPRequestHandler):
             self._send(400, b"{}")
             return
         authorization = self.headers.get("Authorization", "")
-        header_id = self.headers.get("X-Utterance-Id", "")
         stub = _utterance_from_payload(payload)
         with fake._lock:
-            if header_id:
-                utterance_id = header_id
-                if fake._expected_ids and fake._expected_ids[0] == header_id:
-                    fake._expected_ids.popleft()
+            queued = fake._ids_by_text.get(stub.text)
+            if queued:
+                utterance_id = queued.popleft()
             elif fake._expected_ids:
                 utterance_id = fake._expected_ids.popleft()
             else:

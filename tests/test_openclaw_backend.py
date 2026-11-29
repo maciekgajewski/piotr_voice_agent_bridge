@@ -84,7 +84,7 @@ class TestOpenclawContract(BackendContractSuite):
         original_close = backend.close
 
         def submit(utterance: object) -> None:
-            server.expect(utterance.utterance_id)  # type: ignore[attr-defined]
+            server.expect(utterance.utterance_id, utterance.text)  # type: ignore[attr-defined]
             original(utterance)  # type: ignore[arg-type]
 
         def close() -> None:

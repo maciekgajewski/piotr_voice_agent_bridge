@@ -41,3 +41,15 @@
   (``http.client.BadStatusLine: garbage`` on the worker thread;
   ``on_failure`` is not delivered). The caplog assertion checks that a
   successful run's log has no exception text and no token.
+
+- Codex review session ``01a228e4-80b5-7170-90d4-04c67638244c`` (one
+  read-only round). Fixed the P1: a timeout now aborts the socket
+  (shutdown and close) and keeps the pending slot until the HTTP worker
+  thread exits, so a stuck body read cannot free the slot early. Fixed
+  in-scope P2s: a result that finishes after the deadline is ``timeout``,
+  not a late reply; ``_handled`` is discarded when the request retires,
+  so the same id can be submitted again; a non-200 status is returned
+  from the headers without reading the error body; the test-only
+  ``X-Utterance-Id`` header was removed, and the fake server correlates
+  in-flight requests by the latest user text instead. One Codex round
+  only; no bypass flag.
