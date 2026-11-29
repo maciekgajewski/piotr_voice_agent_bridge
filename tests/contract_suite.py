@@ -257,6 +257,9 @@ class BackendContractSuite:
             raise AssertionError("adapters that opt out of late replies must set adapter_timeout_s")
         with self._running() as (harness, collected):
             run_submit(harness.backend, sample_utterance())
+            harness.server.gate.wait_held(1)
+            assert collected.failures == []
+            assert collected.replies == []
             harness.server.clock.advance(self.adapter_timeout_s + 0.1)
             collected.wait_failures(1)
             assert collected.failures == [("utt-1", "timeout")], (

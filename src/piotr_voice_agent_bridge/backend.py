@@ -133,29 +133,36 @@ class FakeBackend:
         try:
             result = self.server.accept(utterance)
             record = False
+            flush_timeout = False
             with self._lock:
-                self._in_transit.discard(utterance.utterance_id)
+                # Leave _in_transit until the next bucket is updated, so the
+                # occupied count never drops in a gap between lock sections.
                 if self._closed or self._close_returned:
+                    self._in_transit.discard(utterance.utterance_id)
                     self._inflight -= 1
                     released = True
                     return
                 if result == "opened":
+                    self._in_transit.discard(utterance.utterance_id)
                     self._pending.append(utterance.utterance_id)
                     self._inflight -= 1
                     released = True
                     record = True
-            if record:
-                self.server.record_received(utterance)
-                return
-            if result == "timeout":
-                with self._lock:
-                    if self._closed or self._close_returned:
-                        self._inflight -= 1
-                        released = True
-                        return
+                elif result == "timeout":
+                    self._in_transit.discard(utterance.utterance_id)
                     self._flushing += 1
                     self._inflight -= 1
                     released = True
+                    flush_timeout = True
+                else:
+                    self._in_transit.discard(utterance.utterance_id)
+                    self._inflight -= 1
+                    released = True
+                    return
+            if record:
+                self.server.record_received(utterance)
+                return
+            if flush_timeout:
                 try:
                     self._invoke(self._on_failure, utterance.utterance_id, "timeout")
                 finally:

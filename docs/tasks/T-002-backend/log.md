@@ -160,3 +160,12 @@
   - P3: a quoted env credential with trailing content (including a
     comment that itself contains quotes) is rejected.
 
+- Codex review (twelfth pass):
+  - P2: a transport timeout now leaves `_in_transit` and enters
+    `_flushing` in the same locked step, so the occupied count never
+    drops in a gap. A unit test covers pending + timeout-transition
+    with `pending_limit=2`.
+  - P2: the unanswered-timeout contract waits until the request is
+    held (deadline armed), asserts no callback yet, then advances the
+    clock past the deadline.
+

@@ -222,6 +222,38 @@ def test_pending_limit_includes_in_flight_failure_flush() -> None:
     backend.close()
 
 
+def test_pending_limit_holds_slot_during_timeout_transition() -> None:
+    on_reply, on_failure, _collected = collect_events()
+    started = threading.Event()
+    release = threading.Event()
+
+    def pause() -> None:
+        started.set()
+        release.wait(timeout=2)
+
+    server = FakeServer(gate_open=False, gate_timeout_s=85.0)
+    backend = FakeBackend(on_reply, on_failure, server=server, pending_limit=2)
+    backend._before_callback = pause
+    backend.submit(sample_utterance("utt-1"))
+    server.gate.open()
+    server.wait_received(1)
+    server.gate.hold()
+    backend.submit(sample_utterance("utt-2"))
+    server.gate.wait_held(1)
+    server.clock.advance(85.1)
+    assert started.wait(timeout=1)
+    try:
+        backend.submit(sample_utterance("utt-3"))
+    except BackendRefused:
+        pass
+    else:
+        raise AssertionError(
+            "a request in the timeout transition must still count toward the limit"
+        )
+    release.set()
+    backend.close()
+
+
 def test_pending_limit_includes_in_flight_transport() -> None:
     on_reply, on_failure, _collected = collect_events()
     backend = FakeBackend(on_reply, on_failure, server=FakeServer(gate_open=False), pending_limit=1)

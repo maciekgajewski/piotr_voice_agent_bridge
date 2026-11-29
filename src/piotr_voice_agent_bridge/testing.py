@@ -49,6 +49,12 @@ class Gate:
         self._opened.set()
         self._released.set()
 
+    def hold(self) -> None:
+        """Close the gate again so later requests wait."""
+        self._opened.clear()
+        if not self._shutdown.is_set():
+            self._released.clear()
+
     def shutdown(self) -> None:
         self._shutdown.set()
         self._released.set()
