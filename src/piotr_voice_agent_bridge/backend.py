@@ -98,7 +98,7 @@ class FakeBackend:
         self._pending: list[str] = []
         self._inflight = 0
         self._closed = False
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._close_returned = False
         self._before_callback: Callable[[], None] | None = None
         self._workers: list[threading.Thread] = []
@@ -124,7 +124,13 @@ class FakeBackend:
 
     def _accept(self, utterance: Utterance) -> None:
         try:
-            self.server.accept(utterance)
+            result = self.server.accept(utterance)
+            if result == "timeout":
+                with self._lock:
+                    if self._closed or utterance.utterance_id not in self._pending:
+                        return
+                    self._pending.remove(utterance.utterance_id)
+                self._invoke(self._on_failure, utterance.utterance_id, "timeout")
         finally:
             with self._lock:
                 self._inflight -= 1
@@ -135,7 +141,7 @@ class FakeBackend:
         with self._lock:
             if self._close_returned:
                 return
-        callback(*args)
+            callback(*args)
 
     def emit_reply(self, utterance_id: str, text: str, *, after_s: float = 0) -> None:
         if after_s:

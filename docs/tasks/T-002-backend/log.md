@@ -109,3 +109,12 @@
     before opening it, so a backend that records the request immediately
     does not pass.
 
+- Codex review (sixth pass):
+  - P2: callback invocation runs under an RLock shared with `close()`,
+    so a new callback cannot start after shutdown; a callback may still
+    call `close()`.
+  - P2: a transport-gate timeout completes the utterance with
+    `on_failure(..., timeout)` instead of leaving it pending.
+  - P3: the close-abandons test uses two in-flight IDs, one for a reply
+    and one for a failure.
+

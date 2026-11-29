@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from typing import Literal
 
 from piotr_voice_agent_bridge.utterance import Utterance
 
@@ -52,19 +53,22 @@ class Gate:
         self._shutdown.set()
         self._released.set()
 
-    def wait(self, timeout_s: float | None = None) -> bool:
-        """Block until the gate opens. Return False if shut down or timed out."""
+    def wait(self, timeout_s: float | None = None) -> Literal["opened", "shutdown", "timeout"]:
+        """Block until the gate opens, is shut down, or the timeout expires."""
         if self._opened.is_set():
-            return True
+            return "opened"
         if self._shutdown.is_set():
-            return False
+            return "shutdown"
         timeout = self._timeout_s if timeout_s is None else timeout_s
         with self._waiters_lock:
             self._waiters += 1
         try:
-            if not self._released.wait(timeout=timeout):
-                return False
-            return self._opened.is_set()
+            self._released.wait(timeout=timeout)
+            if self._opened.is_set():
+                return "opened"
+            if self._shutdown.is_set():
+                return "shutdown"
+            return "timeout"
         finally:
             with self._waiters_lock:
                 self._waiters -= 1
@@ -84,22 +88,24 @@ class Gate:
 class FakeServer:
     """Test-only fake remote: payloads the adapter handed to its transport."""
 
-    def __init__(self, *, gate_open: bool = True) -> None:
+    def __init__(self, *, gate_open: bool = True, gate_timeout_s: float = 5.0) -> None:
         self.received: list[Utterance] = []
-        self.gate = Gate(start_open=gate_open)
+        self.gate = Gate(timeout_s=gate_timeout_s, start_open=gate_open)
         self.clock = TestClock()
         self._lock = threading.Lock()
         self._worker_errors: list[BaseException] = []
 
-    def accept(self, utterance: Utterance) -> None:
+    def accept(self, utterance: Utterance) -> Literal["opened", "shutdown", "timeout"]:
         """Hold the request until the gate opens, then record the payload."""
         try:
-            if not self.gate.wait():
-                return
-            with self._lock:
-                self.received.append(utterance)
+            result = self.gate.wait()
+            if result == "opened":
+                with self._lock:
+                    self.received.append(utterance)
+            return result
         except BaseException as exc:
             self.record_worker_error(exc)
+            return "shutdown"
 
     def record_worker_error(self, exc: BaseException) -> None:
         with self._lock:

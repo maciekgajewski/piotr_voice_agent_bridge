@@ -271,12 +271,13 @@ class BackendContractSuite:
 
     def test_close_abandons_pending(self) -> None:
         with self._running() as (harness, collected):
-            harness.backend.submit(sample_utterance())
+            harness.backend.submit(sample_utterance("utt-1"))
+            harness.backend.submit(sample_utterance("utt-2"))
             harness.server.gate.open()
-            harness.server.wait_received(1)
+            harness.server.wait_received(2)
             harness.backend.close()
             harness.emit_reply("utt-1", self.reply_text)
-            harness.emit_failure("utt-1", "timeout")
+            harness.emit_failure("utt-2", "timeout")
             collected.wait_quiet()
             assert collected.replies == []
             assert collected.failures == []

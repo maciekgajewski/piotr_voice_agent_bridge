@@ -171,3 +171,17 @@ def test_close_does_not_invoke_callback_after_return() -> None:
     release.set()
     thread.join(timeout=1)
     assert delivered == []
+
+
+def test_gate_timeout_emits_timeout_failure() -> None:
+    on_reply, on_failure, collected = collect_events()
+    backend = FakeBackend(
+        on_reply,
+        on_failure,
+        server=FakeServer(gate_open=False, gate_timeout_s=0.2),
+    )
+    backend.submit(sample_utterance("utt-1"))
+    collected.wait_failures(1, timeout_s=1.0)
+    assert collected.failures == [("utt-1", "timeout")]
+    assert collected.replies == []
+    backend.close()
