@@ -101,3 +101,11 @@
   - P3: the history/speaker test uses the harness yielded by `_running()`
     instead of opening a second one.
 
+- Codex review (fifth pass):
+  - P2: emitters check a close-returned flag after a test hook and skip
+    starting a callback once `close()` has returned; covered by a
+    deterministic race test.
+  - P2: the gated contract test waits until a caller is held at the gate
+    before opening it, so a backend that records the request immediately
+    does not pass.
+

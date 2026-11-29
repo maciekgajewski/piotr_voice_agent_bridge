@@ -35,6 +35,8 @@ class Gate:
         self._shutdown = threading.Event()
         self._released = threading.Event()
         self._timeout_s = timeout_s
+        self._waiters = 0
+        self._waiters_lock = threading.Lock()
         if start_open:
             self.open()
 
@@ -52,10 +54,31 @@ class Gate:
 
     def wait(self, timeout_s: float | None = None) -> bool:
         """Block until the gate opens. Return False if shut down or timed out."""
-        timeout = self._timeout_s if timeout_s is None else timeout_s
-        if not self._released.wait(timeout=timeout):
+        if self._opened.is_set():
+            return True
+        if self._shutdown.is_set():
             return False
-        return self._opened.is_set()
+        timeout = self._timeout_s if timeout_s is None else timeout_s
+        with self._waiters_lock:
+            self._waiters += 1
+        try:
+            if not self._released.wait(timeout=timeout):
+                return False
+            return self._opened.is_set()
+        finally:
+            with self._waiters_lock:
+                self._waiters -= 1
+
+    def wait_held(self, count: int = 1, *, timeout_s: float = 1.0) -> None:
+        """Wait until ``count`` callers are blocked in ``wait``."""
+        deadline = time.monotonic() + timeout_s
+        while True:
+            with self._waiters_lock:
+                if self._waiters >= count:
+                    return
+            if time.monotonic() >= deadline:
+                raise AssertionError("transport did not wait on the closed gate")
+            time.sleep(0.01)
 
 
 class FakeServer:

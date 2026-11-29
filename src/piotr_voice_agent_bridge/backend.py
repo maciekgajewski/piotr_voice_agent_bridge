@@ -28,7 +28,6 @@ the backend.
 """
 
 import threading
-import time
 from collections.abc import Callable
 from typing import Literal, Protocol, assert_never, runtime_checkable
 
@@ -99,8 +98,9 @@ class FakeBackend:
         self._pending: list[str] = []
         self._inflight = 0
         self._closed = False
-        self._lock = threading.Condition()
-        self._callback_threads: set[threading.Thread] = set()
+        self._lock = threading.Lock()
+        self._close_returned = False
+        self._before_callback: Callable[[], None] | None = None
         self._workers: list[threading.Thread] = []
 
     def submit(self, utterance: Utterance) -> None:
@@ -129,13 +129,13 @@ class FakeBackend:
             with self._lock:
                 self._inflight -= 1
 
-    def _begin_callback(self) -> None:
-        self._callback_threads.add(threading.current_thread())
-
-    def _end_callback(self) -> None:
+    def _invoke(self, callback: Callable[..., None], *args: object) -> None:
+        if self._before_callback is not None:
+            self._before_callback()
         with self._lock:
-            self._callback_threads.discard(threading.current_thread())
-            self._lock.notify_all()
+            if self._close_returned:
+                return
+        callback(*args)
 
     def emit_reply(self, utterance_id: str, text: str, *, after_s: float = 0) -> None:
         if after_s:
@@ -145,11 +145,7 @@ class FakeBackend:
             if self._closed or utterance_id not in self._pending:
                 return
             self._pending.remove(utterance_id)
-            self._begin_callback()
-        try:
-            self._on_reply(utterance_id, text)
-        finally:
-            self._end_callback()
+        self._invoke(self._on_reply, utterance_id, text)
 
     def emit_failure(self, utterance_id: str, kind: FailureKind, *, after_s: float = 0) -> None:
         if after_s:
@@ -159,11 +155,7 @@ class FakeBackend:
             if self._closed or utterance_id not in self._pending:
                 return
             self._pending.remove(utterance_id)
-            self._begin_callback()
-        try:
-            self._on_failure(utterance_id, kind)
-        finally:
-            self._end_callback()
+        self._invoke(self._on_failure, utterance_id, kind)
 
     def emit_replies(self, *, after_s: float = 0) -> None:
         """Release every pending reply. Used by tests that flush the queue."""
@@ -174,28 +166,15 @@ class FakeBackend:
             pending, self._pending = self._pending, []
         for utterance_id in pending:
             with self._lock:
-                if self._closed:
+                if self._closed or self._close_returned:
                     return
-                self._begin_callback()
-            try:
-                self._on_reply(utterance_id, self._reply_text)
-            finally:
-                self._end_callback()
+            self._invoke(self._on_reply, utterance_id, self._reply_text)
 
     def close(self) -> None:
-        me = threading.current_thread()
         with self._lock:
             self._closed = True
+            self._close_returned = True
             self._pending.clear()
-            # A callback that calls close() must not wait for other callbacks,
-            # or two callback-initiated closes can deadlock.
-            if me not in self._callback_threads:
-                deadline = time.monotonic() + 1.0
-                while self._callback_threads:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    self._lock.wait(timeout=remaining)
             workers, self._workers = self._workers, []
         self.server.gate.shutdown()
         for worker in workers:

@@ -193,6 +193,7 @@ class BackendContractSuite:
             harness.server.raise_worker_errors()
             assert not harness.server.gate.is_open
             assert collected.replies == []
+            harness.server.gate.wait_held(1)
             harness.server.gate.open()
             harness.server.wait_received(1)
             harness.emit_reply("utt-1", self.reply_text)

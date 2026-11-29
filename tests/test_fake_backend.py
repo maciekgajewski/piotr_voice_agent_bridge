@@ -1,3 +1,5 @@
+import threading
+
 from contract_suite import (
     DEFAULT_REPLY_TEXT,
     BackendContractSuite,
@@ -141,3 +143,31 @@ def test_pending_limit_includes_in_flight_transport() -> None:
     else:
         raise AssertionError("in-flight transport work must count toward the limit")
     backend.close()
+
+
+def test_close_does_not_invoke_callback_after_return() -> None:
+    delivered: list[str] = []
+    started = threading.Event()
+    release = threading.Event()
+
+    def on_reply(utterance_id: str, text: str) -> None:
+        delivered.append(utterance_id)
+
+    def on_failure(utterance_id: str, kind: FailureKind) -> None:
+        del utterance_id, kind
+
+    def pause() -> None:
+        started.set()
+        release.wait(timeout=2)
+
+    backend = FakeBackend(on_reply, on_failure, server=FakeServer(gate_open=False), reply_text="x")
+    backend._before_callback = pause
+    backend.submit(sample_utterance("utt-1"))
+    thread = threading.Thread(target=lambda: backend.emit_reply("utt-1", "x"), daemon=True)
+    thread.start()
+    assert started.wait(timeout=1)
+    backend.close()
+    assert delivered == []
+    release.set()
+    thread.join(timeout=1)
+    assert delivered == []
