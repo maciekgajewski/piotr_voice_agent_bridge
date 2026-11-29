@@ -126,3 +126,9 @@
   - P3: the payload test compares the full utterance, including distinct
     area and satellite values and `follow_up=True`.
 
+- Codex review (eighth pass):
+  - P2: the close-during-flush test asserts that exactly one reply is
+    delivered, regardless of which ID arrived first.
+  - P2: the late-reply test advances the injected `server.clock` before
+    emit, and adapters are required to use that clock.
+

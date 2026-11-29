@@ -50,6 +50,8 @@ class Collected:
 
 @dataclass
 class BackendHarness:
+    """The adapter must use ``server.clock`` for time, not ``time.monotonic``."""
+
     backend: Backend
     server: FakeServer
     emit_reply: Callable[..., None]
@@ -232,7 +234,8 @@ class BackendContractSuite:
             harness.backend.submit(sample_utterance())
             harness.server.gate.open()
             harness.server.wait_received(1)
-            harness.emit_reply("utt-1", self.reply_text, after_s=FALLBACK_S + 0.1)
+            harness.server.clock.advance(FALLBACK_S + 0.1)
+            harness.emit_reply("utt-1", self.reply_text)
             collected.wait_replies(1)
             assert collected.reply_at, "a late reply must still invoke the callback"
             assert collected.reply_at[0] > FALLBACK_S, "callback time must be past the fallback"
