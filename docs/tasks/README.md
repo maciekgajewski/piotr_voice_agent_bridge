@@ -8,9 +8,9 @@ Priority is the table order. Status is `planned`, `in progress`, `blocked` or
 | [T-001](T-001-skeleton/) | Repo skeleton: AGENTS.md, `make check`, CI | done |
 | [T-002](T-002-backend/) | Backend interface, config selection, FakeBackend, contract tests | done |
 | [T-003](T-003-bridge-core/) | Bridge core against a fake hub and the FakeBackend (see carry-forwards) | done |
-| [T-004](T-004-grok-webhook/) | Grok webhook backend and the `/reply` endpoint (fake HTTP) | in progress |
+| [T-004](T-004-grok-webhook/) | Grok webhook backend and the `/reply` endpoint (fake HTTP) | done |
 | T-005 | Grok dry-run gate (waits for M-1/M-1b/M-1c/M-2; stop if the median is over 45 s) | planned |
-| T-006 | openclaw adapter, tested only against a fake server and the FakeBackend contract suite | planned |
+| [T-006](T-006-openclaw-backend/) | openclaw adapter, tested only against a fake server and the contract suite | in progress |
 | T-007 | openclaw dry run (waits for M-3) | planned |
 | T-008 | Deploy the bridge (needs Maciej's go) | planned |
 | T-009 | Hardware acceptance, run once per backend (needs Maciej's go) | planned |
@@ -55,9 +55,10 @@ this repo.
   pending-slot TTL is one timer per utterance id with a 50 ms poll, so a
   resubmit of the same id in that window can be discarded by the previous
   timer.
-- T-006: the openclaw HTTP client must ignore proxy environment variables and
-  must not follow redirects. The fixed 85 s client timeout starts when
-  ``submit`` begins, so connection time counts toward the deadline; use one
-  deadline from submit through the response. FakeBackend currently arms
-  ``request_timeout_s`` after transport acceptance — do not grow that timer
-  further in T-002.
+- Later: FakeBackend currently arms ``request_timeout_s`` after transport
+  acceptance — do not grow that timer further in T-002. The openclaw
+  adapter sends speaker and area as one sanitized line in the system
+  message (newlines and control characters stripped, fields capped). It
+  does not send satellite or follow_up. ``close()`` aborts in-flight connections and joins
+  workers with a short timeout; if a worker ignores the close, that join
+  can still block for about 2 s per worker.

@@ -83,14 +83,14 @@ def test_build_backend_selects_fake() -> None:
     assert collected.replies == [("utt-1", "Tak.")]
 
 
-def test_build_backend_openclaw_is_deferred() -> None:
+def test_build_backend_openclaw_requires_settings() -> None:
     on_reply, on_failure, _collected = collect_events()
     try:
         build_backend(AppConfig(backend="openclaw"), on_reply, on_failure)
-    except NotImplementedError:
+    except BackendError:
         pass
     else:
-        raise AssertionError("openclaw must be deferred")
+        raise AssertionError("openclaw settings are required")
 
 
 def test_submitted_alias_is_the_server_payload() -> None:

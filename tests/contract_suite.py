@@ -167,7 +167,10 @@ class BackendContractSuite:
         """Check the transport payload this adapter is designed to send.
 
         FakeBackend and Grok send the full utterance. Openclaw should
-        override this and assert against the messages it actually posts.
+        override this and assert against the messages it actually posts:
+        the system prompt plus one sanitized Speaker/Area line, then
+        history, then the latest text. Satellite and follow_up are not
+        sent as their own fields.
         """
         assert harness.server.received[0] == utterance, (
             "full utterance (speaker Anna, follow_up, area, satellite) must reach the transport"

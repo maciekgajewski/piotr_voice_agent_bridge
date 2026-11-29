@@ -355,7 +355,7 @@ def build_backend(
     """Build the backend named in config.
 
     ``grok_reply_port`` defaults to 8752. Tests pass 0 to bind an ephemeral
-    loopback port. The openclaw adapter is not implemented yet.
+    loopback port.
     """
     if config.backend == "fake":
         return FakeBackend(on_reply, on_failure)
@@ -374,5 +374,18 @@ def build_backend(
             reply_port=grok_reply_port if grok_reply_port is not None else REPLY_PORT,
         )
     if config.backend == "openclaw":
-        raise NotImplementedError("backend 'openclaw' is not implemented yet")
+        # Imported here to avoid a cycle: openclaw_backend imports BackendError.
+        from piotr_voice_agent_bridge.openclaw_backend import OpenclawBackend
+
+        settings = config.openclaw
+        if settings is None:
+            raise BackendError("openclaw settings are required")
+        return OpenclawBackend(
+            on_reply,
+            on_failure,
+            base_url=settings.base_url,
+            api_key=settings.api_key,
+            model=settings.model,
+            timeout_s=settings.timeout_seconds,
+        )
     assert_never(config.backend)
