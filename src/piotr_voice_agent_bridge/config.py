@@ -160,7 +160,10 @@ def _read_config_text(path: Path) -> str:
     try:
         with os.fdopen(fd, "r", encoding="utf-8") as handle:
             closer = -1
-            return handle.read()
+            try:
+                return handle.read()
+            except UnicodeDecodeError:
+                raise ConfigError(f"{path.name} is not valid UTF-8") from None
     finally:
         if closer >= 0:
             os.close(closer)
@@ -196,7 +199,10 @@ def _read_secret_file(path: Path) -> str:
             raise ConfigError(f"{path.name} must be mode 0600")
         with os.fdopen(fd, "r", encoding="utf-8") as handle:
             closer = -1
-            return handle.read()
+            try:
+                return handle.read()
+            except UnicodeDecodeError:
+                raise ConfigError(f"{path.name} is not valid UTF-8") from None
     finally:
         if closer >= 0:
             os.close(closer)

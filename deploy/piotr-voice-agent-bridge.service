@@ -1,6 +1,5 @@
 [Unit]
 Description=Voice hub agent bridge
-After=default.target
 # Fail closed before ExecStart when the owner has not yet created
 # the config or the 0600 env file. Missing keys inside an existing
 # env file are handled by the app (exit 2; see RestartPreventExitStatus).

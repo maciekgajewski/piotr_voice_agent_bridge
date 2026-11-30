@@ -438,3 +438,17 @@ dedupe_window_s = 0
     _write_dir(tmp_path, toml, "")
     with pytest.raises(ConfigError, match="dedupe_window_s"):
         load_config(tmp_path)
+
+
+def test_config_toml_must_be_utf8(tmp_path: Path) -> None:
+    _write_dir(tmp_path, GROK_TOML, "GROK_WEBHOOK_KEY=secret-value\n")
+    (tmp_path / "config.toml").write_bytes(b"backend = \xff")
+    with pytest.raises(ConfigError, match="config.toml is not valid UTF-8"):
+        load_config(tmp_path)
+
+
+def test_secrets_env_must_be_utf8(tmp_path: Path) -> None:
+    _write_dir(tmp_path, GROK_TOML, "GROK_WEBHOOK_KEY=secret-value\n")
+    (tmp_path / "secrets.env").write_bytes(b"GROK_WEBHOOK_KEY=\xff\n")
+    with pytest.raises(ConfigError, match="secrets.env is not valid UTF-8"):
+        load_config(tmp_path)

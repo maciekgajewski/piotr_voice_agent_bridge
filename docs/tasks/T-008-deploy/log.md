@@ -23,3 +23,12 @@
 
 - This is not a Compose deploy. The design bullet for T-008 is
   updated to say systemd --user; see `docs/deploy.md`.
+
+- Codex read-only review (session ``01a22d02-cfd8-79c1-bd62-092bb9624f2a``).
+  P1: removed ``After=default.target`` from the user unit so it does
+  not form an ordering cycle with ``WantedBy=default.target``.
+  P2: the deploy how-to now says the owner must explicitly approve
+  the production install and start; a merged PR or a finished M-2
+  is not enough. P2: a non-UTF-8 ``config.toml`` or ``*.env`` is a
+  ``ConfigError`` (filename only, no file contents) and the CLI
+  still exits 2. P3: CLI tests assert exit status 2 directly.

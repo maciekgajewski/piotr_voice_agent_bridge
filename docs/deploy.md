@@ -72,8 +72,13 @@ No firewall changes. No changes to the hub or to openclaw.
 
 ## Install (no start until the key is present)
 
-Do this on the voice host, as the runtime user, after the deploy
-PR is merged. Pin the production checkout to that merge SHA; do
+Do not install or start the production service just because this
+PR has merged, or just because M-2 is done. The owner (Maciej)
+must explicitly approve that production deployment first. An
+agent's say-so is not approval.
+
+After that approval, do this on the voice host, as the runtime
+user. Pin the production checkout to the approved merge SHA; do
 not use a development worktree.
 
 ```sh
