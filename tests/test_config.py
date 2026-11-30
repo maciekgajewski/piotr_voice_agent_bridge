@@ -464,6 +464,28 @@ def test_unreadable_config_directory_is_config_error(tmp_path: Path) -> None:
         tmp_path.chmod(0o700)
 
 
+def test_config_directory_stat_oserror_is_config_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # chmod 000 is not enough to reach the folder-stat handler: the
+    # owner can still stat the directory inode, and the existing
+    # unreadable-directory test is then satisfied by a later
+    # ConfigError from reading config.toml. Force OSError on Path.stat
+    # for this directory only.
+    _write_dir(tmp_path, 'backend = "fake"\n')
+    resolved = tmp_path.resolve()
+    original_stat = Path.stat
+
+    def _stat(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if Path(self) == resolved:
+            raise OSError("stat failed")
+        return original_stat(self, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", _stat)
+    with pytest.raises(ConfigError, match="failed to read the config directory"):
+        load_config(tmp_path)
+
+
 def test_huge_toml_integer_is_config_error(tmp_path: Path) -> None:
     _write_dir(tmp_path, 'backend = "fake"\nn = ' + "9" * 5000 + "\n")
     with pytest.raises(ConfigError, match="invalid config.toml"):

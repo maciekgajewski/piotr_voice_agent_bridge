@@ -1,5 +1,10 @@
 # Copy to $HOME/.config/piotr_voice_agent_bridge/config.toml
 # and fill in the HTTPS webhook URL. Do not put secrets here.
+#
+# Use 127.0.0.1 for loopback URLs, not localhost or ::1.
+# The unit sets RestrictAddressFamilies=AF_UNIX AF_INET, which
+# blocks IPv6, and localhost may resolve to ::1.
+# /reply always binds 127.0.0.1:8752 (not configurable).
 
 backend = "grok_webhook"
 
@@ -7,6 +12,9 @@ backend = "grok_webhook"
 # Required. Must be https. Provided by the owner.
 webhook_url = "https://example.invalid/webhook"
 
-# Optional. The default hub URL is already loopback:
-# [hub]
-# websocket_url = "ws://127.0.0.1:8750/ws"
+[hub]
+websocket_url = "ws://127.0.0.1:8750/ws"
+
+# If backend is later set to openclaw, use 127.0.0.1 as well:
+# [openclaw]
+# base_url = "http://127.0.0.1:18789/v1/chat/completions"

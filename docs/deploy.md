@@ -4,6 +4,11 @@ This is the production runtime for `backend = "grok_webhook"`.
 The `/reply` endpoint binds `127.0.0.1:8752` only. Nothing is
 exposed to the LAN or the internet.
 
+Loopback URLs in the config (the hub WebSocket and, if used,
+`openclaw.base_url`) must use `127.0.0.1`, not `localhost` or
+`::1`. The unit sets `RestrictAddressFamilies=AF_UNIX AF_INET`,
+which blocks IPv6, and `localhost` may resolve to `::1`.
+
 The bridge does not modify the voice hub, does not change the
 firewall, and does not start or reconfigure openclaw.
 
@@ -127,9 +132,14 @@ state until the file is present and the service is started.
 
 ## M-2 (the owner)
 
-1. Edit `$HOME/.config/piotr_voice_agent_bridge/config.toml`.
-   Set `backend = "grok_webhook"` and set `grok_webhook.webhook_url`
-   to the HTTPS webhook URL (the owner provides this URL).
+1. Edit `$HOME/.config/piotr_voice_agent_bridge/config.toml`
+   (or copy `deploy/config.toml.example` if the file is not there
+   yet). Set `backend = "grok_webhook"` and set
+   `grok_webhook.webhook_url` to the HTTPS webhook URL (the owner
+   provides this URL). Set `hub.websocket_url` to
+   `ws://127.0.0.1:8750/ws`. Use `127.0.0.1` only, not
+   `localhost` or `::1` (see the IPv6 note above). The same rule
+   applies to `openclaw.base_url` if that backend is used later.
 2. Create the env file first, empty, with mode 0600, before
    typing the key:
 

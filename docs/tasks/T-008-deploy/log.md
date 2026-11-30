@@ -83,3 +83,18 @@
   typed; stop the service before switching the checkout on rollback;
   added the Risk note (deploy user / docker group, no usernames);
   acceptance step is the owner's real end-to-end utterance.
+
+- Pre-merge follow-up on the approved head: loopback URLs in
+  ``docs/deploy.md`` and ``deploy/config.toml.example`` now tell
+  the owner to use ``127.0.0.1`` for the hub WebSocket and for
+  ``openclaw.base_url``, not ``localhost`` or ``::1``. The unit's
+  ``RestrictAddressFamilies=AF_UNIX AF_INET`` blocks IPv6, and
+  ``localhost`` may resolve to ``::1``. The example sets
+  ``hub.websocket_url`` explicitly. ``/reply`` remains a fixed
+  bind of ``127.0.0.1:8752`` (not a config key).
+
+- Added ``test_config_directory_stat_oserror_is_config_error``,
+  which monkeypatches ``Path.stat`` on the config directory so the
+  folder-stat ``OSError`` handler is actually reached. Mutation:
+  removing that handler makes this test fail with ``OSError``;
+  production code was restored.
