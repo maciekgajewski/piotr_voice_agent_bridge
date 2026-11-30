@@ -10,9 +10,9 @@ Priority is the table order. Status is `planned`, `in progress`, `blocked` or
 | [T-003](T-003-bridge-core/) | Bridge core against a fake hub and the FakeBackend (see carry-forwards) | done |
 | [T-004](T-004-grok-webhook/) | Grok webhook backend and the `/reply` endpoint (fake HTTP) | done |
 | T-005 | Grok dry-run gate (waits for M-1/M-1b/M-1c/M-2; stop if the median is over 45 s) | planned |
-| [T-006](T-006-openclaw-backend/) | openclaw adapter, tested only against a fake server and the contract suite | in progress |
+| [T-006](T-006-openclaw-backend/) | openclaw adapter, tested only against a fake server and the contract suite | done |
 | T-007 | openclaw dry run (waits for M-3) | planned |
-| T-008 | Deploy the bridge (needs Maciej's go) | planned |
+| [T-008](T-008-deploy/) | Production deploy with backend grok_webhook (systemd --user; see docs/deploy.md) | in progress |
 | T-009 | Hardware acceptance, run once per backend (needs Maciej's go) | planned |
 | T-010 | Docs (needs Maciej's go) | planned |
 

@@ -52,8 +52,8 @@ New repo **`piotr_voice_agent_bridge`**.
 
 - The name is backend-agnostic. It is preferred over
   `piotr_voice_grok_bridge`, which would be wrong as soon as openclaw lands.
-- Public, MIT licence. One small Python package, run with Docker Compose,
-  `restart: unless-stopped`.
+- Public, MIT licence. One small Python package, run as a systemd --user
+  unit that starts at boot once lingering is enabled (see `docs/deploy.md`).
 
 What the core does:
 
@@ -276,7 +276,7 @@ project manager bot.
 
 **Phase 1: live (each step needs Maciej's go)**
 
-- **T-008** Deploy the bridge next to the hub as a separate Compose project.
+- **T-008** Deploy the bridge next to the hub as a systemd --user unit (not a Compose project; see `docs/deploy.md`). Needs Maciej's go.
 - **T-009** Hardware acceptance (below), run once per backend.
 - **T-010** Docs: setup, switching backends, key rotation, troubleshooting.
 

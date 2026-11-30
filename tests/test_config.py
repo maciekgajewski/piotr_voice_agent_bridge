@@ -438,3 +438,70 @@ dedupe_window_s = 0
     _write_dir(tmp_path, toml, "")
     with pytest.raises(ConfigError, match="dedupe_window_s"):
         load_config(tmp_path)
+
+
+def test_config_toml_must_be_utf8(tmp_path: Path) -> None:
+    _write_dir(tmp_path, GROK_TOML, "GROK_WEBHOOK_KEY=secret-value\n")
+    (tmp_path / "config.toml").write_bytes(b"backend = \xff")
+    with pytest.raises(ConfigError, match="config.toml is not valid UTF-8"):
+        load_config(tmp_path)
+
+
+def test_secrets_env_must_be_utf8(tmp_path: Path) -> None:
+    _write_dir(tmp_path, GROK_TOML, "GROK_WEBHOOK_KEY=secret-value\n")
+    (tmp_path / "secrets.env").write_bytes(b"GROK_WEBHOOK_KEY=\xff\n")
+    with pytest.raises(ConfigError, match="secrets.env is not valid UTF-8"):
+        load_config(tmp_path)
+
+
+def test_unreadable_config_directory_is_config_error(tmp_path: Path) -> None:
+    _write_dir(tmp_path, 'backend = "fake"\n')
+    tmp_path.chmod(0o000)
+    try:
+        with pytest.raises(ConfigError, match="failed to read"):
+            load_config(tmp_path)
+    finally:
+        tmp_path.chmod(0o700)
+
+
+def test_config_directory_stat_oserror_is_config_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # chmod 000 is not enough to reach the folder-stat handler: the
+    # owner can still stat the directory inode, and the existing
+    # unreadable-directory test is then satisfied by a later
+    # ConfigError from reading config.toml. Force OSError on Path.stat
+    # for this directory only.
+    _write_dir(tmp_path, 'backend = "fake"\n')
+    resolved = tmp_path.resolve()
+    original_stat = Path.stat
+
+    def _stat(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if Path(self) == resolved:
+            raise OSError("stat failed")
+        return original_stat(self, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", _stat)
+    with pytest.raises(ConfigError, match="failed to read the config directory"):
+        load_config(tmp_path)
+
+
+def test_huge_toml_integer_is_config_error(tmp_path: Path) -> None:
+    _write_dir(tmp_path, 'backend = "fake"\nn = ' + "9" * 5000 + "\n")
+    with pytest.raises(ConfigError, match="invalid config.toml"):
+        load_config(tmp_path)
+
+
+def test_toml_overflowerror_is_config_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tomllib
+
+    _write_dir(tmp_path, 'backend = "fake"\n')
+
+    def _boom(_data: str) -> object:
+        raise OverflowError("too big")
+
+    monkeypatch.setattr(tomllib, "loads", _boom)
+    with pytest.raises(ConfigError, match="invalid config.toml"):
+        load_config(tmp_path)

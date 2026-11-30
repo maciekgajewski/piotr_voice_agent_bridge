@@ -10,8 +10,12 @@ import signal
 from pathlib import Path
 
 from piotr_voice_agent_bridge.backend import build_backend
-from piotr_voice_agent_bridge.config import load_config, production_config_dir
+from piotr_voice_agent_bridge.config import ConfigError, load_config, production_config_dir
 from piotr_voice_agent_bridge.core import Bridge
+
+# Config errors exit 2 so the systemd unit can set RestartPreventExitStatus=2
+# and avoid a restart loop when the owner has not yet provided a secret.
+CONFIG_ERROR_EXIT_CODE = 2
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -28,7 +32,11 @@ def main(argv: list[str] | None = None) -> None:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     directory = args.config_dir if args.config_dir is not None else production_config_dir()
-    config = load_config(directory)
+    try:
+        config = load_config(directory)
+    except ConfigError as exc:
+        logging.getLogger("piotr_voice_agent_bridge").error("config error: %s", exc)
+        raise SystemExit(CONFIG_ERROR_EXIT_CODE) from None
 
     async def run() -> None:
         bridge = Bridge(
