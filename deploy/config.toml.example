@@ -1,0 +1,12 @@
+# Copy to $HOME/.config/piotr_voice_agent_bridge/config.toml
+# and fill in the HTTPS webhook URL. Do not put secrets here.
+
+backend = "grok_webhook"
+
+[grok_webhook]
+# Required. Must be https. Provided by the owner.
+webhook_url = "https://example.invalid/webhook"
+
+# Optional. The default hub URL is already loopback:
+# [hub]
+# websocket_url = "ws://127.0.0.1:8750/ws"

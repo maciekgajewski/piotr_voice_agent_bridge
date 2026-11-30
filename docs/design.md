@@ -276,7 +276,7 @@ project manager bot.
 
 **Phase 1: live (each step needs Maciej's go)**
 
-- **T-008** Deploy the bridge next to the hub as a separate Compose project.
+- **T-008** Deploy the bridge next to the hub as a systemd --user unit (not a Compose project; see `docs/deploy.md`). Needs Maciej's go.
 - **T-009** Hardware acceptance (below), run once per backend.
 - **T-010** Docs: setup, switching backends, key rotation, troubleshooting.
 

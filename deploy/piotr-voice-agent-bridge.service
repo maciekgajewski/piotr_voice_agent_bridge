@@ -1,0 +1,27 @@
+[Unit]
+Description=Voice hub agent bridge
+After=default.target
+# Fail closed before ExecStart when the owner has not yet created
+# the config or the 0600 env file. Missing keys inside an existing
+# env file are handled by the app (exit 2; see RestartPreventExitStatus).
+ConditionPathExists=%h/.config/piotr_voice_agent_bridge/config.toml
+ConditionPathExists=%h/.config/piotr_voice_agent_bridge/secrets.env
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=exec
+WorkingDirectory=%h/src/piotr_voice_agent_bridge-prod
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=%h/.local/bin:/usr/bin
+# Use uv's project environment (CPython 3.12). Do not use the system
+# python3; it may be a different version than the project requires.
+ExecStart=%h/.local/bin/uv run --frozen --no-dev python -m piotr_voice_agent_bridge
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=2
+# Secrets are not listed here. The app loads 0600 *.env files from
+# the production config directory itself.
+
+[Install]
+WantedBy=default.target
