@@ -92,9 +92,13 @@ uv -C "$HOME/src/piotr_voice_agent_bridge-prod" sync --frozen --no-dev
 umask 077
 mkdir -p "$HOME/.config/piotr_voice_agent_bridge"
 chmod 700 "$HOME/.config/piotr_voice_agent_bridge"
-cp "$HOME/src/piotr_voice_agent_bridge-prod/deploy/config.toml.example" \
-  "$HOME/.config/piotr_voice_agent_bridge/config.toml"
+if [ ! -e "$HOME/.config/piotr_voice_agent_bridge/config.toml" ]; then
+  cp "$HOME/src/piotr_voice_agent_bridge-prod/deploy/config.toml.example" \
+    "$HOME/.config/piotr_voice_agent_bridge/config.toml"
+fi
 # Leave secrets.env to the owner (M-2). Do not create it with a key.
+# Do not overwrite an existing config.toml (it may already have the
+# owner's webhook URL).
 
 mkdir -p "$HOME/.config/systemd/user"
 cp "$HOME/src/piotr_voice_agent_bridge-prod/deploy/piotr-voice-agent-bridge.service" \
@@ -154,9 +158,15 @@ systemctl --user stop piotr-voice-agent-bridge.service
 systemctl --user disable piotr-voice-agent-bridge.service
 ```
 
-To roll back the code: `git -C "$HOME/src/piotr_voice_agent_bridge-prod" fetch`
-and `checkout --detach` the previous known-good SHA, then
-`uv sync --frozen --no-dev` and `systemctl --user restart piotr-voice-agent-bridge.service`.
+To roll back the code:
+
+```sh
+git -C "$HOME/src/piotr_voice_agent_bridge-prod" fetch
+git -C "$HOME/src/piotr_voice_agent_bridge-prod" checkout --detach <sha>
+uv -C "$HOME/src/piotr_voice_agent_bridge-prod" sync --frozen --no-dev
+systemctl --user restart piotr-voice-agent-bridge.service
+```
+
 To roll back the unit file, copy the previous `deploy/piotr-voice-agent-bridge.service`
 into `%h/.config/systemd/user/`, then `daemon-reload` and restart.
 

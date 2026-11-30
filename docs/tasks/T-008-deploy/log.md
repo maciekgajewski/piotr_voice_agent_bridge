@@ -32,3 +32,10 @@
   is not enough. P2: a non-UTF-8 ``config.toml`` or ``*.env`` is a
   ``ConfigError`` (filename only, no file contents) and the CLI
   still exits 2. P3: CLI tests assert exit status 2 directly.
+
+- Second Codex read-only review (session
+  ``01a22d05-3bec-78a0-848a-8ba066fde0d5``). P2: install copies the
+  example ``config.toml`` only when that file does not already
+  exist. P2: the design overview now matches the systemd --user
+  runtime. P3: rollback uses ``git -C`` and ``uv -C`` on the
+  production checkout. No third Codex round.

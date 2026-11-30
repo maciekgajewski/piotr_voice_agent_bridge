@@ -52,8 +52,8 @@ New repo **`piotr_voice_agent_bridge`**.
 
 - The name is backend-agnostic. It is preferred over
   `piotr_voice_grok_bridge`, which would be wrong as soon as openclaw lands.
-- Public, MIT licence. One small Python package, run with Docker Compose,
-  `restart: unless-stopped`.
+- Public, MIT licence. One small Python package, run as a systemd --user
+  unit that starts at boot once lingering is enabled (see `docs/deploy.md`).
 
 What the core does:
 
