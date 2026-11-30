@@ -12,13 +12,15 @@ StartLimitBurst=5
 Type=exec
 WorkingDirectory=%h/src/piotr_voice_agent_bridge-prod
 Environment=PYTHONUNBUFFERED=1
-Environment=PATH=%h/.local/bin:/usr/bin
-# Use uv's project environment (CPython 3.12). Do not use the system
-# python3; it may be a different version than the project requires.
-ExecStart=%h/.local/bin/uv run --frozen --no-dev python -m piotr_voice_agent_bridge
+# Use the project venv created at install/rollback time. Do not run
+# `uv sync` or `uv run` here; those can require network at boot.
+ExecStart=%h/src/piotr_voice_agent_bridge-prod/.venv/bin/python -m piotr_voice_agent_bridge
 Restart=on-failure
 RestartSec=5
 RestartPreventExitStatus=2
+NoNewPrivileges=yes
+UMask=0077
+RestrictAddressFamilies=AF_UNIX AF_INET
 # Secrets are not listed here. The app loads 0600 *.env files from
 # the production config directory itself.
 

@@ -36,10 +36,13 @@ image tag and `--restart unless-stopped`, but it is more moving
 parts and shares the host network with the hub's existing ports.
 systemd --user is the simpler reliable option.
 
-The production process is `uv run --frozen --no-dev python -m piotr_voice_agent_bridge`
-from a dedicated checkout `%h/src/piotr_voice_agent_bridge-prod`,
-pinned to a merge SHA, not a development worktree. Config lives
-in `%h/.config/piotr_voice_agent_bridge/` (`config.toml` and
+The production process is
+`.venv/bin/python -m piotr_voice_agent_bridge` from a dedicated
+checkout `%h/src/piotr_voice_agent_bridge-prod`, pinned to a merge
+SHA, not a development worktree. The venv is created at install
+or rollback with `uv --directory <checkout> sync --frozen --no-dev`
+(use `--directory`, not a short `-C` flag; uv 0.13 does not accept `-C`). Config
+lives in `%h/.config/piotr_voice_agent_bridge/` (`config.toml` and
 `secrets.env`).
 
 ## Fail-closed

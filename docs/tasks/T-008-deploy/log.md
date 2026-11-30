@@ -39,3 +39,47 @@
   exist. P2: the design overview now matches the systemd --user
   runtime. P3: rollback uses ``git -C`` and ``uv -C`` on the
   production checkout. No third Codex round.
+
+- Manager review of PR #7 at ``b6e76d0``: CHANGES REQUESTED.
+  ``uv -C`` is not accepted by uv 0.13.1 on the voice host; install
+  and rollback now use ``uv --directory``. A repo-wide search found
+  no remaining ``uv -C`` invocations.
+
+  Unit hardening was tested with a throwaway user unit named
+  ``t008-hardening-test`` (``systemd-run --user``, ``/bin/true`` and
+  a system ``python3`` import only; not the bridge, and not binding
+  8752). The unit was stopped and reset afterwards.
+
+  Results: ``NoNewPrivileges=yes``, ``UMask=0077`` (umask inside the
+  unit was ``0077``), and ``RestrictAddressFamilies=AF_UNIX AF_INET``
+  started successfully and are in the unit. ``PrivateTmp=yes`` did
+  not isolate ``/tmp`` (a host file stayed visible, and a file the
+  unit wrote appeared on the host), so it was not added.
+  ``ProtectSystem=yes`` and ``ProtectSystem=strict`` also started,
+  but they did not remount ``/usr`` read-only (no ``/usr`` entry in
+  ``mountinfo``, and a write to ``/usr`` failed with the same
+  permission error as without the setting, because the user is not
+  root). They were not added.
+
+  ``systemd-analyze --user verify`` on the final unit reported that
+  the venv interpreter path is not executable, which is expected
+  in this phase because the production checkout has not been
+  installed. There were no unknown-directive errors.
+
+  ``ExecStart`` now uses ``.venv/bin/python -m piotr_voice_agent_bridge``
+  so start does not run ``uv sync`` or ``uv run``.
+
+  ``OSError`` while reading the config directory or its files, and
+  ``OverflowError`` or ``ValueError`` from ``tomllib.loads`` (CPython
+  3.12 raises ``ValueError`` for a TOML integer of more than 4300
+  digits), are mapped to ``ConfigError`` and exit 2. Tests cover an
+  unreadable directory, a huge integer, and a monkeypatched
+  ``OverflowError``. Mutation checks: removing the ``OSError``
+  handler around the config file stat makes the unreadable-directory
+  test fail; removing ``OverflowError`` from the ``tomllib.loads``
+  handler makes the overflow test fail.
+
+  Docs: create ``secrets.env`` under ``umask 077`` before the key is
+  typed; stop the service before switching the checkout on rollback;
+  added the Risk note (deploy user / docker group, no usernames);
+  acceptance step is the owner's real end-to-end utterance.

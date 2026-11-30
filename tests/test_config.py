@@ -452,3 +452,34 @@ def test_secrets_env_must_be_utf8(tmp_path: Path) -> None:
     (tmp_path / "secrets.env").write_bytes(b"GROK_WEBHOOK_KEY=\xff\n")
     with pytest.raises(ConfigError, match="secrets.env is not valid UTF-8"):
         load_config(tmp_path)
+
+
+def test_unreadable_config_directory_is_config_error(tmp_path: Path) -> None:
+    _write_dir(tmp_path, 'backend = "fake"\n')
+    tmp_path.chmod(0o000)
+    try:
+        with pytest.raises(ConfigError, match="failed to read"):
+            load_config(tmp_path)
+    finally:
+        tmp_path.chmod(0o700)
+
+
+def test_huge_toml_integer_is_config_error(tmp_path: Path) -> None:
+    _write_dir(tmp_path, 'backend = "fake"\nn = ' + "9" * 5000 + "\n")
+    with pytest.raises(ConfigError, match="invalid config.toml"):
+        load_config(tmp_path)
+
+
+def test_toml_overflowerror_is_config_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tomllib
+
+    _write_dir(tmp_path, 'backend = "fake"\n')
+
+    def _boom(_data: str) -> object:
+        raise OverflowError("too big")
+
+    monkeypatch.setattr(tomllib, "loads", _boom)
+    with pytest.raises(ConfigError, match="invalid config.toml"):
+        load_config(tmp_path)

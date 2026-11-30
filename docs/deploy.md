@@ -32,12 +32,25 @@ with the hub's existing ports.
 | Unit file (installed) | `%h/.config/systemd/user/piotr-voice-agent-bridge.service` |
 | Unit file (in the repo) | `deploy/piotr-voice-agent-bridge.service` |
 
-The app is started with `uv run --frozen --no-dev python -m piotr_voice_agent_bridge`
-from the production checkout, so it uses the project's CPython 3.12
-environment. Do not use the system `python3`.
+The app is started with the project venv interpreter,
+`%h/src/piotr_voice_agent_bridge-prod/.venv/bin/python -m piotr_voice_agent_bridge`.
+That venv is created at install or rollback with
+`uv --directory ... sync --frozen --no-dev`. The unit does not run
+`uv sync` or `uv run` at start, so boot does not need network.
+Do not use the system `python3`.
 
 The unit does not load the env file itself. The app reads `*.env`
 from the config directory.
+
+## Risk
+
+The webhook key in the 0600 env file is readable by every process
+running as the deploy user, and by processes in the docker group
+on this host. If the key may have leaked, rotate it. If the
+webhook platform allows a usage cap on the routine, set one.
+Moving the service to a dedicated user should wait until docker
+is removed from the agents on this host. Running as the deploy
+user is accepted for now.
 
 ## Fail-closed start
 
@@ -45,7 +58,9 @@ from the config directory.
   start (`ConditionPathExists`) and does not restart-loop. The
   status shows that a start condition failed.
 - If the files exist but a required secret or setting is missing
-  or invalid, the app logs `config error: ...` (for example
+  or invalid (including an unreadable config directory, a
+  non-UTF-8 file, or a huge TOML number), the app logs
+  `config error: ...` (for example
   `config error: missing secret GROK_WEBHOOK_KEY`) and exits 2.
   `RestartPreventExitStatus=2` stops a crash-loop. Other crashes
   still restart, with `RestartSec=5` and a start limit of 5 tries
@@ -87,7 +102,7 @@ git clone <repo-url> "$HOME/src/piotr_voice_agent_bridge-prod"
 git -C "$HOME/src/piotr_voice_agent_bridge-prod" checkout --detach <sha>
 
 export PATH="$HOME/.local/bin:$PATH"
-uv -C "$HOME/src/piotr_voice_agent_bridge-prod" sync --frozen --no-dev
+uv --directory "$HOME/src/piotr_voice_agent_bridge-prod" sync --frozen --no-dev
 
 umask 077
 mkdir -p "$HOME/.config/piotr_voice_agent_bridge"
@@ -115,18 +130,22 @@ state until the file is present and the service is started.
 1. Edit `$HOME/.config/piotr_voice_agent_bridge/config.toml`.
    Set `backend = "grok_webhook"` and set `grok_webhook.webhook_url`
    to the HTTPS webhook URL (the owner provides this URL).
-2. Create `$HOME/.config/piotr_voice_agent_bridge/secrets.env`
-   containing only:
+2. Create the env file first, empty, with mode 0600, before
+   typing the key:
+
+   ```sh
+   (umask 077; : > "$HOME/.config/piotr_voice_agent_bridge/secrets.env")
+   ```
+
+3. Then type only the following into that file yourself:
 
    ```sh
    GROK_WEBHOOK_KEY=<the-key>
    ```
 
-   Type the key yourself. Do not ask an agent to paste it. Never
-   print it, log it, or commit it.
-3. `chmod 600 "$HOME/.config/piotr_voice_agent_bridge/secrets.env"`
-   and confirm the config directory is mode 0700 and owned by the
-   runtime user.
+   Do not ask an agent to paste it. Never print it, log it, or
+   commit it. Confirm the file is mode 0600 and the config
+   directory is mode 0700 and owned by the deploy user.
 4. Start the service:
 
    ```sh
@@ -158,13 +177,15 @@ systemctl --user stop piotr-voice-agent-bridge.service
 systemctl --user disable piotr-voice-agent-bridge.service
 ```
 
-To roll back the code:
+To roll back the code, stop the service first, then switch the
+checkout:
 
 ```sh
+systemctl --user stop piotr-voice-agent-bridge.service
 git -C "$HOME/src/piotr_voice_agent_bridge-prod" fetch
 git -C "$HOME/src/piotr_voice_agent_bridge-prod" checkout --detach <sha>
-uv -C "$HOME/src/piotr_voice_agent_bridge-prod" sync --frozen --no-dev
-systemctl --user restart piotr-voice-agent-bridge.service
+uv --directory "$HOME/src/piotr_voice_agent_bridge-prod" sync --frozen --no-dev
+systemctl --user start piotr-voice-agent-bridge.service
 ```
 
 To roll back the unit file, copy the previous `deploy/piotr-voice-agent-bridge.service`
@@ -185,3 +206,8 @@ Stopping the bridge does not stop the hub or openclaw.
    nothing is spoken, and the process stays up. (A 200 is
    expected; the handler accepts a well-formed body and the core
    drops an id that is not pending.)
+5. Acceptance: the owner says the real end-to-end utterance
+   ("Ryszardzie, ile jest dwa plus dwa?") and hears a spoken
+   answer. This is the production acceptance step; the fake
+   `/reply` smoke test above only checks that the hop and the
+   endpoint stay up.

@@ -115,24 +115,30 @@ def load_config(directory: Path) -> AppConfig:
     are opened with ``O_NOFOLLOW`` and must be regular files, owned by the
     current user, and mode 0600.
     """
-    directory = directory.resolve()
-    if not directory.is_dir():
-        raise ConfigError(f"config directory does not exist: {directory}")
-    dir_info = directory.stat()
+    try:
+        directory = directory.resolve()
+        if not directory.is_dir():
+            raise ConfigError(f"config directory does not exist: {directory}")
+        dir_info = directory.stat()
+    except OSError:
+        raise ConfigError("failed to read the config directory") from None
     if dir_info.st_uid != os.geteuid():
         raise ConfigError("config directory must be owned by the current user")
     if dir_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         raise ConfigError("config directory must not be group- or world-writable")
 
     config_path = directory / CONFIG_FILENAME
-    if config_path.is_symlink():
-        raise ConfigError(f"{CONFIG_FILENAME} must not be a symlink")
-    if not config_path.is_file():
-        raise ConfigError(f"missing {CONFIG_FILENAME} in config directory")
+    try:
+        if config_path.is_symlink():
+            raise ConfigError(f"{CONFIG_FILENAME} must not be a symlink")
+        if not config_path.is_file():
+            raise ConfigError(f"missing {CONFIG_FILENAME} in config directory")
+    except OSError:
+        raise ConfigError(f"failed to read {CONFIG_FILENAME}") from None
 
     try:
         raw = tomllib.loads(_read_config_text(config_path))
-    except tomllib.TOMLDecodeError as exc:
+    except (tomllib.TOMLDecodeError, OverflowError, ValueError) as exc:
         raise ConfigError(f"invalid {CONFIG_FILENAME}") from exc
 
     backend = _backend_name(raw.get("backend"))
@@ -164,6 +170,8 @@ def _read_config_text(path: Path) -> str:
                 return handle.read()
             except UnicodeDecodeError:
                 raise ConfigError(f"{path.name} is not valid UTF-8") from None
+            except OSError:
+                raise ConfigError(f"failed to read {path.name}") from None
     finally:
         if closer >= 0:
             os.close(closer)
@@ -171,9 +179,12 @@ def _read_config_text(path: Path) -> str:
 
 def _load_secrets(directory: Path) -> dict[str, Secret]:
     secrets: dict[str, Secret] = {}
-    env_files = sorted(
-        path for path in directory.iterdir() if path.suffix == ".env" and not path.is_dir()
-    )
+    try:
+        env_files = sorted(
+            path for path in directory.iterdir() if path.suffix == ".env" and not path.is_dir()
+        )
+    except OSError:
+        raise ConfigError("failed to read the config directory") from None
     for path in env_files:
         parsed = _parse_env_file(path, _read_secret_file(path))
         for key, value in parsed.items():
@@ -203,6 +214,8 @@ def _read_secret_file(path: Path) -> str:
                 return handle.read()
             except UnicodeDecodeError:
                 raise ConfigError(f"{path.name} is not valid UTF-8") from None
+            except OSError:
+                raise ConfigError(f"failed to read {path.name}") from None
     finally:
         if closer >= 0:
             os.close(closer)
