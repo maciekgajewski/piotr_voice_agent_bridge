@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import stat
 import tomllib
 from collections.abc import Mapping
@@ -27,6 +28,11 @@ DEFAULT_DEDUPE_WINDOW_S = 3.0
 BackendName = Literal["fake", "grok_webhook", "openclaw"]
 _SECRET_KEYS = frozenset(("GROK_WEBHOOK_KEY", "OPENCLAW_TOKEN"))
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
+DEFAULT_OPENCLAW_MODEL = "openclaw/voice"
+# "openclaw/<agentId>": 1-64 ASCII letters, digits, "_" or "-", starting
+# with a letter or digit. fullmatch plus ASCII rejects trailing newlines
+# and non-ASCII characters.
+_OPENCLAW_MODEL_RE = re.compile(r"openclaw/[A-Za-z0-9][A-Za-z0-9_-]{0,63}", re.ASCII)
 
 PRODUCTION_CONFIG_DIRNAME = Path(".config") / "piotr_voice_agent_bridge"
 
@@ -352,10 +358,14 @@ def _parse_openclaw(section: object, secrets: Mapping[str, Secret]) -> OpenclawS
         raw = section
     if "timeout_seconds" in raw:
         raise ConfigError("openclaw.timeout_seconds is fixed at 85")
-    if "model" in raw:
-        raise ConfigError("openclaw.model is fixed at openclaw/voice")
+    model = raw.get("model", DEFAULT_OPENCLAW_MODEL)
+    if not isinstance(model, str) or _OPENCLAW_MODEL_RE.fullmatch(model) is None:
+        raise ConfigError(
+            "openclaw.model must be openclaw/<agentId> with an agent id of 1-64 "
+            "ASCII letters, digits, _ or -, starting with a letter or digit"
+        )
     # Loopback-only override (approved): default production endpoint, but
-    # tests may point at another 127.0.0.1 / ::1 URL. Model and timeout stay fixed.
+    # tests may point at another 127.0.0.1 / ::1 URL. Timeout stays fixed.
     base_url = raw.get("base_url", "http://127.0.0.1:18789/v1/chat/completions")
     if not isinstance(base_url, str) or not base_url:
         raise ConfigError("openclaw.base_url must be a non-empty string")
@@ -364,7 +374,7 @@ def _parse_openclaw(section: object, secrets: Mapping[str, Secret]) -> OpenclawS
         raise ConfigError("openclaw.base_url must be a loopback http(s) URL")
     return OpenclawSettings(
         base_url=base_url,
-        model="openclaw/voice",
+        model=model,
         timeout_seconds=85.0,
         api_key=_require_secret(secrets, "OPENCLAW_TOKEN"),
     )

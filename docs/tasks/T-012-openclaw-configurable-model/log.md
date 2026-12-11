@@ -1,0 +1,29 @@
+# T-012 log
+
+## 2026-12-11
+
+- Started from `origin/main` at 12cd7ae in a new worktree on branch
+  `t-012-openclaw-configurable-model`. Task number: `docs/tasks/README.md`
+  lists T-001 to T-011 (T-011 is an uncommitted local proposal in the
+  main clone), so the next unused number is T-012.
+- The repo had no existing agent-id pattern, so the pattern from the
+  task brief is used: `openclaw/[A-Za-z0-9][A-Za-z0-9_-]{0,63}`,
+  matched with `re.fullmatch` and `re.ASCII`.
+- `backend.py` passes `settings.model` to `OpenclawBackend`, and the
+  backend puts `self._model` into the payload, so no backend code
+  change is needed.
+- Implemented: `config.py` accepts an optional `openclaw.model`, default
+  `openclaw/voice`, validated with
+  `re.compile(r"openclaw/[A-Za-z0-9][A-Za-z0-9_-]{0,63}", re.ASCII)` and
+  `fullmatch`. The `timeout_seconds` rejection and the loopback-only
+  `base_url` check are unchanged.
+- Tests: `tests/test_config.py` covers the default, 8 valid values and
+  29 invalid values, and checks that `timeout_seconds` and a
+  non-loopback `base_url` are still rejected with a custom model set.
+  `tests/test_openclaw_backend.py` loads `model = "openclaw/ryszard"`
+  from a temp config dir, builds the backend with `build_backend`, and
+  checks that the fake server receives `model: "openclaw/ryszard"`.
+- Docs: `docs/openclaw-backend.md` (new "Choosing the agent" section,
+  step 4 updated) and `deploy/config.toml.example`.
+- `make check`: ruff, format check and pyright clean; pytest 218 passed,
+  4 skipped.
