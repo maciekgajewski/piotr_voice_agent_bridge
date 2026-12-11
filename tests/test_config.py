@@ -259,8 +259,13 @@ def test_openclaw_model_accepts_valid_agent_ids(tmp_path: Path, model: str) -> N
 )
 def test_openclaw_model_rejects_invalid_values(tmp_path: Path, model_literal: str) -> None:
     _write_dir(tmp_path, _openclaw_model_toml(model_literal), "OPENCLAW_TOKEN=token-value\n")
-    with pytest.raises(ConfigError, match=r"openclaw\.model must be openclaw/<agentId>"):
+    with pytest.raises(ConfigError, match=r"openclaw\.model must be openclaw/<agentId>") as exc:
         load_config(tmp_path)
+    # The message is fixed, so no rejected value is echoed.
+    assert str(exc.value) == (
+        "openclaw.model must be openclaw/<agentId> with an agent id of 1-64 "
+        "ASCII letters, digits, _ or -, starting with a letter or digit"
+    )
 
 
 def test_openclaw_custom_model_keeps_timeout_and_loopback_checks(tmp_path: Path) -> None:

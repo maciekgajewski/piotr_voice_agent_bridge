@@ -40,3 +40,15 @@
     `openclaw.model` only at an agent restricted like `voice`.
   - Codex could not run pytest inside its read-only sandbox (no writable
     temporary directory). `make check` passes outside the sandbox.
+- Manager review of PR #8 at 36ab3f4: approved, with two small follow-ups.
+  - `docs/design.md` §5 now notes that `openclaw.model` in `config.toml`
+    can select another agent as `openclaw/<agentId>`, defaulting to
+    `"openclaw/voice"`.
+  - `tests/test_config.py`: the invalid-model test now asserts that the
+    `ConfigError` message equals the fixed text exactly, for every
+    parametrized invalid value. A `value not in message` check was tried
+    first, but `"openclaw/"` and `"openclaw"` are substrings of the fixed
+    message itself, so it failed for those two cases. Exact equality
+    covers all cases, short values included.
+- `make check`: ruff, format check and pyright clean; pytest 218 passed,
+  4 skipped.
