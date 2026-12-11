@@ -194,14 +194,99 @@ def test_openclaw_section_must_be_a_table(tmp_path: Path) -> None:
         load_config(tmp_path)
 
 
-def test_openclaw_model_cannot_be_overridden(tmp_path: Path) -> None:
+def _openclaw_model_toml(model_literal: str) -> str:
+    return f"""backend = "openclaw"
+
+[openclaw]
+model = {model_literal}
+"""
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "openclaw/voice",
+        "openclaw/ryszard",
+        "openclaw/richard",
+        "openclaw/agent-1",
+        "openclaw/agent_2",
+        "openclaw/A",
+        "openclaw/0",
+        "openclaw/" + "a" * 64,
+    ],
+)
+def test_openclaw_model_accepts_valid_agent_ids(tmp_path: Path, model: str) -> None:
+    _write_dir(tmp_path, _openclaw_model_toml(f'"{model}"'), "OPENCLAW_TOKEN=token-value\n")
+    config = load_config(tmp_path)
+    assert config.openclaw is not None
+    assert config.openclaw.model == model
+    assert config.openclaw.timeout_seconds == 85.0
+
+
+@pytest.mark.parametrize(
+    "model_literal",
+    [
+        "1",
+        "true",
+        "1.5",
+        '["openclaw/voice"]',
+        '{ id = "openclaw/voice" }',
+        '""',
+        '"openclaw/"',
+        '"voice"',
+        '"openclaw"',
+        '"Openclaw/voice"',
+        '"openai/voice"',
+        '"openclaw:voice"',
+        '"openclaw/voice/extra"',
+        '"openclaw/../main"',
+        '"openclaw/.."',
+        '"openclaw/."',
+        '"openclaw/voice other"',
+        '" openclaw/voice"',
+        '"openclaw/voice "',
+        '"openclaw/voice\\n"',
+        '"openclaw/voi\\tce"',
+        '"openclaw/voi\\u0000ce"',
+        '"openclaw/voice\\u007f"',
+        '"openclaw/-voice"',
+        '"openclaw/_voice"',
+        '"openclaw/voíce"',
+        '"openclaw/голос"',
+        '"openclaw/١"',
+        '"openclaw/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"',
+    ],
+)
+def test_openclaw_model_rejects_invalid_values(tmp_path: Path, model_literal: str) -> None:
+    _write_dir(tmp_path, _openclaw_model_toml(model_literal), "OPENCLAW_TOKEN=token-value\n")
+    with pytest.raises(ConfigError, match=r"openclaw\.model must be openclaw/<agentId>") as exc:
+        load_config(tmp_path)
+    # The message is fixed, so no rejected value is echoed.
+    assert str(exc.value) == (
+        "openclaw.model must be openclaw/<agentId> with an agent id of 1-64 "
+        "ASCII letters, digits, _ or -, starting with a letter or digit"
+    )
+
+
+def test_openclaw_custom_model_keeps_timeout_and_loopback_checks(tmp_path: Path) -> None:
     toml = """backend = "openclaw"
 
 [openclaw]
-model = "openclaw/other"
+model = "openclaw/ryszard"
+timeout_seconds = 30
 """
     _write_dir(tmp_path, toml, "OPENCLAW_TOKEN=token-value\n")
-    with pytest.raises(ConfigError, match="model is fixed"):
+    with pytest.raises(ConfigError, match="fixed at 85"):
+        load_config(tmp_path)
+
+    toml = """backend = "openclaw"
+
+[openclaw]
+model = "openclaw/ryszard"
+base_url = "http://10.0.0.1:18789/v1/chat/completions"
+"""
+    _write_dir(tmp_path, toml, "OPENCLAW_TOKEN=token-value\n")
+    with pytest.raises(ConfigError, match="loopback"):
         load_config(tmp_path)
 
 

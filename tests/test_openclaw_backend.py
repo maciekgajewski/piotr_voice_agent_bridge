@@ -6,7 +6,9 @@ import logging
 import socket
 import threading
 import time
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 from contract_suite import (
@@ -25,7 +27,7 @@ from piotr_voice_agent_bridge.backend import (
     ReplyCallback,
     build_backend,
 )
-from piotr_voice_agent_bridge.config import AppConfig, OpenclawSettings, Secret
+from piotr_voice_agent_bridge.config import AppConfig, OpenclawSettings, Secret, load_config
 from piotr_voice_agent_bridge.openclaw_backend import (
     DEFAULT_BASE_URL,
     DEFAULT_MODEL,
@@ -118,6 +120,40 @@ class TestOpenclawContract(BackendContractSuite):
         assert payload["model"] == DEFAULT_MODEL
         assert payload["stream"] is False
         assert payload["messages"] == messages_from_utterance(utterance)  # type: ignore[arg-type]
+
+
+def test_configured_openclaw_model_reaches_the_payload(tmp_path: Path) -> None:
+    tmp_path.chmod(0o700)
+    (tmp_path / "config.toml").write_text(
+        'backend = "openclaw"\n\n[openclaw]\nmodel = "openclaw/ryszard"\n',
+        encoding="utf-8",
+    )
+    env_path = tmp_path / "secrets.env"
+    env_path.write_text("OPENCLAW_TOKEN=test-openclaw-token\n", encoding="utf-8")
+    env_path.chmod(0o600)
+    settings = load_config(tmp_path).openclaw
+    assert settings is not None
+
+    on_reply, on_failure, collected = collect_events()
+    server = FakeOpenclawServer(gate_open=True)
+    # Same wiring as build_backend: the model comes from the loaded settings.
+    backend = build_backend(
+        AppConfig(
+            backend="openclaw",
+            openclaw=replace(settings, base_url=server.url),
+        ),
+        on_reply,
+        on_failure,
+    )
+    assert isinstance(backend, OpenclawBackend)
+    try:
+        backend.submit(sample_utterance())
+        server.wait_received(1)
+        collected.wait_replies(1)
+        assert server.payloads[0]["model"] == "openclaw/ryszard"
+    finally:
+        backend.close()
+        server.close()
 
 
 def test_chat_sends_bearer_and_messages() -> None:

@@ -131,7 +131,9 @@ Public docs (docs.openclaw.ai, read 29 Nov 2026):
 
 1. `submit` makes one non-streaming chat-completions POST with
    `model: "openclaw/voice"` and the messages: a short system prompt, then the
-   history, then the latest text. The default URL is
+   history, then the latest text. `openclaw.model` in `config.toml` can
+   select another agent as `openclaw/<agentId>`; it defaults to
+   `"openclaw/voice"`. The default URL is
    `http://127.0.0.1:18789/v1/chat/completions`. `openclaw.base_url` may be set
    to another loopback `http` or `https` URL whose host is `127.0.0.1` or
    `::1` (port and path may differ), so tests can inject a transport. Hosts

@@ -18,3 +18,6 @@ websocket_url = "ws://127.0.0.1:8750/ws"
 # If backend is later set to openclaw, use 127.0.0.1 as well:
 # [openclaw]
 # base_url = "http://127.0.0.1:18789/v1/chat/completions"
+# Optional. Default "openclaw/voice". Must be openclaw/<agentId>:
+# 1-64 ASCII letters, digits, _ or -, starting with a letter or digit.
+# model = "openclaw/voice"

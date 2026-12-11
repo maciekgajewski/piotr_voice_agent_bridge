@@ -25,9 +25,32 @@ backend = "openclaw"
 # Optional. The default is the loopback chat-completions URL:
 # http://127.0.0.1:18789/v1/chat/completions
 # Only 127.0.0.1 or ::1, http or https, are allowed. Hosts outside
-# loopback are rejected. The model is fixed at `openclaw/voice`. The
-# client timeout is fixed at 85 seconds and starts when `submit` begins.
+# loopback are rejected.
+# Optional. The default is "openclaw/voice". See "Choosing the agent"
+# below for the allowed format.
+# model = "openclaw/voice"
+# The client timeout is fixed at 85 seconds and starts when `submit`
+# begins. Setting timeout_seconds is rejected.
 ```
+
+### Choosing the agent (`openclaw.model`)
+
+`openclaw.model` selects the openclaw agent (see step 4 below). If it
+is omitted, the bridge sends `openclaw/voice`.
+
+The value must be a string of the form `openclaw/<agentId>`, where the
+agent id is 1 to 64 characters, uses only ASCII letters, digits, `_`
+and `-`, and starts with a letter or digit. For example
+`openclaw/ryszard`, `openclaw/agent-1` or `openclaw/agent_2`. Any other
+value stops the bridge at startup with a config error: a non-string, a
+different or missing prefix, an empty agent id, extra slashes, `..`,
+whitespace, control characters, a leading `-`, `_` or `.`, non-ASCII
+characters, or an agent id longer than 64 characters. The bridge does
+not check that the agent exists in openclaw.
+
+Changing `openclaw.model` does not change the other limits:
+`openclaw.timeout_seconds` stays fixed at 85, and `openclaw.base_url`
+stays loopback-only.
 
 Store the gateway token as `OPENCLAW_TOKEN` in the host env file, mode
 0600. The token is treated as a secret: never log it, never print it,
@@ -185,8 +208,10 @@ catch-all key.
 
 Openclaw treats the OpenAI `model` field as an agent target.
 `openclaw/<agentId>` or `openclaw:<agentId>` routes to that agent, so
-`openclaw/voice` selects the `voice` agent. The bridge's model is
-fixed at `openclaw/voice`.
+`openclaw/voice` selects the `voice` agent. The bridge sends
+`openclaw.model`, which defaults to `openclaw/voice` and can name
+another agent (see "Choosing the agent" above). Point it only at an
+agent that is restricted like the `voice` agent in step 3.
 
 Source: [OpenAI chat completions](https://docs.openclaw.ai/gateway/openai-http-api)
 (agent-first model contract), including the worked example
