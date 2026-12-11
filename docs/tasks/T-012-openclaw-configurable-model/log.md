@@ -27,3 +27,16 @@
   step 4 updated) and `deploy/config.toml.example`.
 - `make check`: ruff, format check and pyright clean; pytest 218 passed,
   4 skipped.
+- Codex read-only review (`codex exec --sandbox read-only review --base main`,
+  session 01a26463-ae88-7fc2-96e2-17fb61cdab66) on ccbdd6f: one P2, no P1.
+  - P2: "Update the approved design before allowing agent overrides".
+    `docs/design.md` §5 says `submit` posts `model: "openclaw/voice"` and
+    lists a dedicated, restricted `voice` agent, while the format check
+    cannot verify an agent's permissions.
+  - Not changed in this PR. The manager asked for this change on Maciej's
+    behalf, and `docs/design.md` was kept out of scope. The PR description
+    calls out the design difference, as AGENTS.md allows, and asks for
+    Maciej's decision on a design update. The docs now say to point
+    `openclaw.model` only at an agent restricted like `voice`.
+  - Codex could not run pytest inside its read-only sandbox (no writable
+    temporary directory). `make check` passes outside the sandbox.
