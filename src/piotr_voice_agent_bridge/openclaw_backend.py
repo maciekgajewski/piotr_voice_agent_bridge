@@ -184,10 +184,8 @@ def chat_payload(
 @dataclass(slots=True)
 class _DeviceSession:
     session_key: str
-    base_key: str
     last_request_at: float
     last_known_speaker: str | None
-    collision_seq: int = 1
 
 
 def _require_loopback_url(base_url: str) -> tuple[str, str, int, str]:
@@ -377,6 +375,8 @@ class OpenclawBackend:
         self._workers: list[threading.Thread] = []
         self._connections: dict[str, list[http.client.HTTPConnection]] = {}
         self._sessions: dict[str, _DeviceSession] = {}
+        self._last_session_ts = ""
+        self._same_second_counts: dict[str, int] = {}
         self._abort = threading.Event()
 
     def submit(self, utterance: Utterance) -> None:
@@ -427,23 +427,18 @@ class OpenclawBackend:
             if existing is None:
                 self._evict_if_full(now)
             device = _sanitize_device_id(utterance.satellite)
-            base_key = f"voice-{device}-{self._format_start_timestamp(now)}"
-            active_keys = {sess.session_key for sess in self._sessions.values()}
-            if existing is not None and base_key == existing.base_key:
-                seq = existing.collision_seq + 1
-                session_key = f"{base_key}-{seq}"
-            else:
-                seq = 1
-                session_key = base_key
-            while session_key in active_keys:
-                seq += 1
-                session_key = f"{base_key}-{seq}"
+            ts = self._format_start_timestamp(now)
+            if ts != self._last_session_ts:
+                self._last_session_ts = ts
+                self._same_second_counts.clear()
+            base_key = f"voice-{device}-{ts}"
+            count = self._same_second_counts.get(base_key, 0) + 1
+            self._same_second_counts[base_key] = count
+            session_key = base_key if count == 1 else f"{base_key}-{count}"
             self._sessions[utterance.satellite] = _DeviceSession(
                 session_key=session_key,
-                base_key=base_key,
                 last_request_at=now,
                 last_known_speaker=current_speaker,
-                collision_seq=seq,
             )
             return session_key, None
         existing.last_request_at = now
@@ -651,3 +646,5 @@ class OpenclawBackend:
             self._handled.clear()
             self._connections.clear()
             self._sessions.clear()
+            self._same_second_counts.clear()
+            self._last_session_ts = ""

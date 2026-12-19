@@ -33,3 +33,11 @@
 - Fixed both: added deterministic 8-hex SHA-256 disambiguation when a device id
   is altered/truncated/fallback plus active-key collision guard; caught
   `OverflowError` in `_parse_openclaw`; added tests for both.
+
+- Codex read-only review round 2 (on `65c7040`): found one P2 (with a
+  subsecond idle timeout, evicting an expired session within the same UTC
+  second could recreate its old `user` key). Fixed by tracking per-second
+  base-key counts independently of `_sessions` (and removing `base_key` /
+  `collision_seq` from `_DeviceSession`), plus a unit test covering same-second
+  eviction.
+- Re-ran `make check` and pushed `t013-openclaw-device-sessions` for PR.

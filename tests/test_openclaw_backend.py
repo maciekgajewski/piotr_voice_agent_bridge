@@ -1005,3 +1005,44 @@ def test_backend_rejects_invalid_session_idle_s(bad_idle: object) -> None:
             api_key=Secret("test-openclaw-token"),
             session_idle_s=bad_idle,  # type: ignore[arg-type]
         )
+
+
+def test_same_second_eviction_does_not_reuse_expired_session_key() -> None:
+    on_reply, on_failure, collected = collect_events()
+    server = FakeOpenclawServer(gate_open=True)
+    clock = TestClock()
+    backend = _make_backend(
+        on_reply,
+        on_failure,
+        server.url,
+        session_idle_s=0.1,
+        clock=clock,
+        wall_start=1797667200.0,
+    )
+    try:
+        backend.submit(_utt("u0", satellite="sat-0", speaker="Maciej"))
+        server.wait_received(1)
+        collected.wait_replies(1)
+        first_key = server.payloads[0]["user"]
+        assert first_key == "voice-sat-0-20261219T080000Z"
+
+        # Fill the table and advance past the 0.1s idle timeout within the same UTC second.
+        clock.advance(0.2)
+        for idx in range(1, 130):
+            backend.submit(_utt(f"fill-{idx}", satellite=f"sat-{idx}", speaker="Maciej"))
+            server.wait_received(idx + 1)
+            collected.wait_replies(idx + 1)
+
+        # sat-0 was evicted; re-submitting within the same second must still get a new key.
+        backend.submit(_utt("u0-again", satellite="sat-0", speaker="Iza"))
+        server.wait_received(131)
+        collected.wait_replies(131)
+        second_key = server.payloads[-1]["user"]
+        assert second_key == "voice-sat-0-20261219T080000Z-2"
+        assert second_key != first_key
+        msgs = server.payloads[-1]["messages"]
+        assert isinstance(msgs, list)
+        assert "Speaker changed:" not in msgs[0]["content"]
+    finally:
+        backend.close()
+        server.close()
