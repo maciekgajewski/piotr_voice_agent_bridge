@@ -377,7 +377,10 @@ def _parse_openclaw(section: object, secrets: Mapping[str, Secret]) -> OpenclawS
     raw_idle = raw.get("session_idle_seconds", DEFAULT_OPENCLAW_SESSION_IDLE_S)
     if isinstance(raw_idle, bool) or not isinstance(raw_idle, (int, float)):
         raise ConfigError("openclaw.session_idle_seconds must be a positive number")
-    session_idle_seconds = float(raw_idle)
+    try:
+        session_idle_seconds = float(raw_idle)
+    except OverflowError:
+        raise ConfigError("openclaw.session_idle_seconds must be a positive number") from None
     if not math.isfinite(session_idle_seconds) or session_idle_seconds <= 0:
         raise ConfigError("openclaw.session_idle_seconds must be a positive number")
     return OpenclawSettings(

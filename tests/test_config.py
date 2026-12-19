@@ -629,6 +629,7 @@ session_idle_seconds = {literal}
         ('"secret-idle-value"', "secret-idle-value"),
         ("[]", "[]"),
         ("{}", "{}"),
+        ("9" * 400, "99999"),
     ],
 )
 def test_openclaw_session_idle_seconds_invalid(

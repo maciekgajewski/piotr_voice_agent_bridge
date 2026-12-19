@@ -12,6 +12,7 @@ Never log exception text or the Bearer token.
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import logging
@@ -104,10 +105,19 @@ def _sanitize_context_field(value: str) -> str:
 
 
 def _sanitize_device_id(satellite: str) -> str:
-    """Return a safe ASCII device token for OpenClaw session keys."""
+    """Return a safe ASCII device token for OpenClaw session keys.
+
+    Clean ASCII tokens are kept as-is; modified, truncated, or fallback
+    tokens carry an 8-hex SHA-256 suffix of the raw id so distinct
+    satellites do not collide.
+    """
     cleaned = _DEVICE_KEY_RE.sub("_", satellite).strip("_-")
-    cleaned = cleaned[:_MAX_DEVICE_KEY_LEN].strip("_-")
-    return cleaned or "device"
+    truncated = cleaned[:_MAX_DEVICE_KEY_LEN].strip("_-")
+    if truncated and truncated == satellite:
+        return truncated
+    digest = hashlib.sha256(satellite.encode("utf-8")).hexdigest()[:8]
+    prefix = cleaned[: _MAX_DEVICE_KEY_LEN - 9].strip("_-") or "device"
+    return f"{prefix}-{digest}"
 
 
 def _sanitized_speaker(utterance: Utterance) -> str | None:
@@ -418,12 +428,16 @@ class OpenclawBackend:
                 self._evict_if_full(now)
             device = _sanitize_device_id(utterance.satellite)
             base_key = f"voice-{device}-{self._format_start_timestamp(now)}"
+            active_keys = {sess.session_key for sess in self._sessions.values()}
             if existing is not None and base_key == existing.base_key:
                 seq = existing.collision_seq + 1
                 session_key = f"{base_key}-{seq}"
             else:
                 seq = 1
                 session_key = base_key
+            while session_key in active_keys:
+                seq += 1
+                session_key = f"{base_key}-{seq}"
             self._sessions[utterance.satellite] = _DeviceSession(
                 session_key=session_key,
                 base_key=base_key,

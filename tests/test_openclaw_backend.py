@@ -923,20 +923,35 @@ def test_configured_session_idle_seconds_reaches_backend(tmp_path: Path) -> None
         server.close()
 
 
-def test_device_id_sanitized_in_session_key() -> None:
+def test_device_id_sanitized_and_disambiguated_in_same_second() -> None:
     on_reply, on_failure, collected = collect_events()
     server = FakeOpenclawServer(gate_open=True)
-    backend = _make_backend(on_reply, on_failure, server.url, wall_start=1797667200.0)
+    clock = TestClock()
+    backend = _make_backend(on_reply, on_failure, server.url, clock=clock, wall_start=1797667200.0)
     try:
-        backend.submit(_utt("u1", satellite="kuchnia/pe 01\n\x07"))
-        server.wait_received(1)
-        collected.wait_replies(1)
-        assert server.payloads[0]["user"] == "voice-kuchnia_pe_01-20261219T080000Z"
-
-        backend.submit(_utt("u2", satellite="///"))
-        server.wait_received(2)
-        collected.wait_replies(2)
-        assert server.payloads[1]["user"] == "voice-device-20261219T080000Z"
+        satellites = [
+            "room_a",
+            "room.a",
+            "room/a",
+            "kuchnia/pe 01\n\x07",
+            "///",
+            "???",
+            "x" * 60 + "1",
+            "x" * 60 + "2",
+        ]
+        keys: list[str] = []
+        for idx, sat in enumerate(satellites, start=1):
+            backend.submit(_utt(f"u{idx}", satellite=sat))
+            server.wait_received(idx)
+            collected.wait_replies(idx)
+            key = server.payloads[-1]["user"]
+            assert isinstance(key, str)
+            assert re.fullmatch(r"voice-[A-Za-z0-9_-]{1,48}-20261219T080000Z", key)
+            keys.append(key)
+        # Clean ASCII id keeps its exact token.
+        assert keys[0] == "voice-room_a-20261219T080000Z"
+        # Distinct satellites starting in the same second never share a session key.
+        assert len(set(keys)) == len(satellites)
     finally:
         backend.close()
         server.close()

@@ -79,7 +79,8 @@ service, and it does not read its files.
   "Session behavior").
 - Each satellite (`utterance.satellite`) gets its own key of the form
   `voice-<device>-<YYYYMMDDTHHMMSSZ>`, where `<device>` is sanitized
-  to ASCII `[A-Za-z0-9_-]` (max 48 chars, fallback `device`).
+  to ASCII `[A-Za-z0-9_-]` (max 48 chars, fallback `device`, with an 8-hex
+  hash suffix when altered or truncated so distinct devices cannot collide).
 - A gap of at most `openclaw.session_idle_seconds` (default 3600 s)
   reuses the session; a larger gap starts a new session and resets
   the last known speaker.

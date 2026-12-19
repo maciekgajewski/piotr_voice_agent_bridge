@@ -25,3 +25,11 @@
   `docs/design.md`.
 - `make check` passed: ruff check clean, ruff format clean (48 files),
   pyright 0 errors, pytest 247 passed, 4 skipped.
+
+- Codex read-only review round 1 (on `a183931`): found P1 (sanitized/truncated
+  distinct satellites starting in the same UTC second could collide on `user`
+  key) and P3 (400-digit TOML integer in `session_idle_seconds` raised
+  `OverflowError` on `float()`).
+- Fixed both: added deterministic 8-hex SHA-256 disambiguation when a device id
+  is altered/truncated/fallback plus active-key collision guard; caught
+  `OverflowError` in `_parse_openclaw`; added tests for both.
