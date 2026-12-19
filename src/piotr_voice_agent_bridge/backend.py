@@ -387,5 +387,6 @@ def build_backend(
             api_key=settings.api_key,
             model=settings.model,
             timeout_s=settings.timeout_seconds,
+            session_idle_s=settings.session_idle_seconds,
         )
     assert_never(config.backend)

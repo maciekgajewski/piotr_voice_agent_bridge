@@ -141,8 +141,12 @@ Public docs (docs.openclaw.ai, read 29 Nov 2026):
 2. The client timeout is fixed at 85 s and starts when `submit` begins, so
    time spent connecting counts toward the deadline. On 200,
    `choices[0].message.content` goes to `reply()`.
-3. It stays stateless; the bridge history gives continuity, the same as
-   Backend 1.
+3. It reuses one OpenClaw session per device via the OpenAI `user` field
+   (`voice-<device>-<YYYYMMDDTHHMMSSZ>`) while requests arrive within
+   `openclaw.session_idle_seconds` (default 3600 s), and stops resending
+   bridge-side history so turns are not duplicated. Within a session, a
+   sanitized `Speaker changed: now <new> (previously <old>).` system line is
+   added when the recognized speaker changes between known speakers.
 4. It uses loopback only. No new port, no firewall change.
 
 ### Assumed or unknown

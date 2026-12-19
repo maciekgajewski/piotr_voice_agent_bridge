@@ -1,0 +1,43 @@
+# T-013 log
+
+## 2026-12-19
+
+- Created branch `t013-openclaw-device-sessions` in a fresh worktree off
+  `origin/main` (`aec0b57`). Left the main clone and its uncommitted T-011
+  files untouched.
+- Checked OpenClaw documentation
+  (`https://docs.openclaw.ai/gateway/openai-http-api`) and upstream gateway
+  implementation (`src/gateway/http-utils.ts`): `POST /v1/chat/completions`
+  supports the OpenAI `user` field to derive a stable per-agent session key
+  (`agent:<agentId>:openai-user:<user>`).
+- Probed `http://127.0.0.1:18789/health` (`200 {"ok":true,"status":"live"}`)
+  and `/v1/models` (`401 Unauthorized` without a bearer token). Authenticated
+  live verification against the local gateway was skipped because obtaining a
+  token would require reading forbidden secret files.
+- Wrote `plan.md`.
+
+- Implemented per-device OpenClaw session reuse via OpenAI `user` field
+  (`voice-<device>-<YYYYMMDDTHHMMSSZ>`), configurable
+  `openclaw.session_idle_seconds` (default 3600 s), sanitized
+  speaker-change system note, and omission of duplicate bridge-side history
+  on OpenClaw requests.
+- Updated `docs/openclaw-backend.md`, `deploy/config.toml.example`, and
+  `docs/design.md`.
+- `make check` passed: ruff check clean, ruff format clean (48 files),
+  pyright 0 errors, pytest 247 passed, 4 skipped.
+
+- Codex read-only review round 1 (on `a183931`): found P1 (sanitized/truncated
+  distinct satellites starting in the same UTC second could collide on `user`
+  key) and P3 (400-digit TOML integer in `session_idle_seconds` raised
+  `OverflowError` on `float()`).
+- Fixed both: added deterministic 8-hex SHA-256 disambiguation when a device id
+  is altered/truncated/fallback plus active-key collision guard; caught
+  `OverflowError` in `_parse_openclaw`; added tests for both.
+
+- Codex read-only review round 2 (on `65c7040`): found one P2 (with a
+  subsecond idle timeout, evicting an expired session within the same UTC
+  second could recreate its old `user` key). Fixed by tracking per-second
+  base-key counts independently of `_sessions` (and removing `base_key` /
+  `collision_seq` from `_DeviceSession`), plus a unit test covering same-second
+  eviction.
+- Re-ran `make check` and pushed `t013-openclaw-device-sessions` for PR.

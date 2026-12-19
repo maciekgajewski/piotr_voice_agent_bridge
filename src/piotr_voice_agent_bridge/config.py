@@ -29,6 +29,7 @@ BackendName = Literal["fake", "grok_webhook", "openclaw"]
 _SECRET_KEYS = frozenset(("GROK_WEBHOOK_KEY", "OPENCLAW_TOKEN"))
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
 DEFAULT_OPENCLAW_MODEL = "openclaw/voice"
+DEFAULT_OPENCLAW_SESSION_IDLE_S = 3600.0
 # "openclaw/<agentId>": 1-64 ASCII letters, digits, "_" or "-", starting
 # with a letter or digit. fullmatch plus ASCII rejects trailing newlines
 # and non-ASCII characters.
@@ -76,6 +77,7 @@ class OpenclawSettings:
     model: str
     timeout_seconds: float
     api_key: Secret
+    session_idle_seconds: float = DEFAULT_OPENCLAW_SESSION_IDLE_S
 
 
 @dataclass(frozen=True, slots=True)
@@ -372,9 +374,19 @@ def _parse_openclaw(section: object, secrets: Mapping[str, Secret]) -> OpenclawS
     parsed, hostname = _parse_url(base_url, what="openclaw.base_url")
     if parsed.scheme not in {"http", "https"} or hostname not in _LOOPBACK_HOSTS:
         raise ConfigError("openclaw.base_url must be a loopback http(s) URL")
+    raw_idle = raw.get("session_idle_seconds", DEFAULT_OPENCLAW_SESSION_IDLE_S)
+    if isinstance(raw_idle, bool) or not isinstance(raw_idle, (int, float)):
+        raise ConfigError("openclaw.session_idle_seconds must be a positive number")
+    try:
+        session_idle_seconds = float(raw_idle)
+    except OverflowError:
+        raise ConfigError("openclaw.session_idle_seconds must be a positive number") from None
+    if not math.isfinite(session_idle_seconds) or session_idle_seconds <= 0:
+        raise ConfigError("openclaw.session_idle_seconds must be a positive number")
     return OpenclawSettings(
         base_url=base_url,
         model=model,
         timeout_seconds=85.0,
         api_key=_require_secret(secrets, "OPENCLAW_TOKEN"),
+        session_idle_seconds=session_idle_seconds,
     )

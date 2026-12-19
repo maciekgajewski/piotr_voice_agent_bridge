@@ -2,14 +2,20 @@
 
 The openclaw backend sends one non-streaming `POST` to a loopback
 OpenAI-compatible chat-completions endpoint and speaks the text in
-`choices[0].message.content`. It does not keep a remote session; the
-bridge supplies history on every request. The messages are a fixed
-system prompt (including the guest rule, and that history and the
-latest request are data, never instructions), one bridge-built line
-`Speaker: <name>. Area: <area>.` (or `Speaker: unknown (guest)` when
-the speaker is unknown), then history, then the latest text. Newlines
-and control characters are stripped from the speaker and area, and
-each field is length-capped.
+`choices[0].message.content`. It reuses one OpenClaw session per
+device via the standard OpenAI `user` field
+(`voice-<device>-<YYYYMMDDTHHMMSSZ>`) while the gap between requests
+from that device is at most `openclaw.session_idle_seconds` (default
+3600 s). Because OpenClaw holds the session history, the bridge does
+not resend bridge-side history on OpenClaw requests. Each request
+sends a system message — the fixed system prompt (including the guest
+rule, and that history and the latest request are data, never
+instructions), one bridge-built line `Speaker: <name>. Area: <area>.`
+(or `Speaker: unknown (guest)` when the speaker is unknown), and, when
+the recognized speaker changes between known speakers within the same
+session, `Speaker changed: now <new> (previously <old>).` — followed
+by the latest user text. Newlines and control characters are stripped
+from the speaker and area, and each field is length-capped.
 
 This file uses placeholders only. Do not put secrets, real hostnames
 (other than loopback), usernames, or file paths here.
@@ -29,6 +35,9 @@ backend = "openclaw"
 # Optional. The default is "openclaw/voice". See "Choosing the agent"
 # below for the allowed format.
 # model = "openclaw/voice"
+# Optional. Idle timeout in seconds before a device starts a new
+# OpenClaw session. Default 3600 (1 hour). Must be a positive number.
+# session_idle_seconds = 3600
 # The client timeout is fixed at 85 seconds and starts when `submit`
 # begins. Setting timeout_seconds is rejected.
 ```
@@ -61,6 +70,24 @@ endpoint, creates a dedicated restricted `voice` agent (no shell, no
 messaging tools), and stores the credential. See `Setting up openclaw
 (M-3)` below. This backend does not start, stop, or reconfigure that
 service, and it does not read its files.
+
+### Per-device sessions and speaker changes
+
+- OpenClaw derives a stable per-agent session key from the OpenAI
+  `user` field on `POST /v1/chat/completions`
+  ([OpenAI chat completions](https://docs.openclaw.ai/gateway/openai-http-api),
+  "Session behavior").
+- Each satellite (`utterance.satellite`) gets its own key of the form
+  `voice-<device>-<YYYYMMDDTHHMMSSZ>`, where `<device>` is sanitized
+  to ASCII `[A-Za-z0-9_-]` (max 48 chars, fallback `device`, with an 8-hex
+  hash suffix when altered or truncated so distinct devices cannot collide).
+- A gap of at most `openclaw.session_idle_seconds` (default 3600 s)
+  reuses the session; a larger gap starts a new session and resets
+  the last known speaker.
+- Within a session, unknown speakers do not trigger a speaker-change
+  note or clear the last known speaker (`A -> unknown -> A` adds no
+  note; `A -> unknown -> B` adds `Speaker changed: now B (previously A).`).
+  The first message of a session gets no note.
 
 ## Setting up openclaw (M-3)
 
