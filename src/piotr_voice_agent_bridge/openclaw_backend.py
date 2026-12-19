@@ -669,6 +669,10 @@ class OpenclawBackend:
                 while not finished.wait(timeout=0.02):
                     _abort_connections(conn_holder)
                 break
+        if result and 400 <= result[0][0] < 500:
+            # A definite rejection wins over a deadline hit in the same tick,
+            # so the caller can still roll back the undelivered turn.
+            return result[0]
         if expired() or self._abort.is_set():
             raise TimeoutError("openclaw POST timed out")
         if errors:

@@ -97,16 +97,16 @@ Two should-fixes from the independent review of PR #9, plus one nit.
    `last_request_at` is restored with the rest. An undelivered request is
    not activity openclaw saw, so it should not extend the idle window, and
    a failed first request leaves no session behind.
-2. **Same-device ordering.** \`submit()\` appends the utterance id, under
+2. **Same-device ordering.** `submit()` appends the utterance id, under
    the backend lock, to a FIFO queue for its satellite. A worker waits on a
    condition variable until its id is at the head of that queue. Only then
    does it prepare session state and send. It leaves the queue when its POST
    ends, so a device's turns reach openclaw strictly in submit order. Other
    devices have their own queues and are not blocked. Waiting counts toward
    the 85 s deadline. A request that times out while waiting, or is still
-   waiting when \`close()\` runs, leaves the queue without preparing or
+   waiting when `close()` runs, leaves the queue without preparing or
    sending anything. A device's queue is deleted once it is empty, so the
-   queues are bounded by \`pending_limit\`. Session eviction is unchanged.
+   queues are bounded by `pending_limit`. Session eviction is unchanged.
    (The backend uses threads, not asyncio.)
 3. **Nit: same-second key reuse after a restart. Accepted, not changed.**
    The counter lives only in memory. A reused key needs the bridge to

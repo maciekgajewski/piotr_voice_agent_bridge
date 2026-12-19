@@ -1191,8 +1191,14 @@ def test_same_device_requests_are_ordered_other_devices_are_not() -> None:
         assert _system_lines(server)[-1] == "Speaker changed: now Maciej (previously Iza)."
         server.emit_reply("a3", "Ok.")
         collected.wait_replies(4)
-        with backend._lock:
-            assert backend._device_queues == {}
+        # Workers leave their queue after the reply callback; wait for that.
+        deadline = time.monotonic() + 2.0
+        while True:
+            with backend._lock:
+                if backend._device_queues == {}:
+                    break
+            assert time.monotonic() < deadline, "device queues were not cleaned up"
+            time.sleep(0.01)
     finally:
         backend.close()
         server.close()
