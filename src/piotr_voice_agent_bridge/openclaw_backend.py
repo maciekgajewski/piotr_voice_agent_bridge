@@ -15,10 +15,14 @@ from __future__ import annotations
 import http.client
 import json
 import logging
+import math
+import re
 import socket
 import threading
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Protocol
 from urllib.parse import urlparse
 
@@ -29,15 +33,19 @@ from piotr_voice_agent_bridge.backend import (
     FailureKind,
     ReplyCallback,
 )
-from piotr_voice_agent_bridge.config import Secret
+from piotr_voice_agent_bridge.config import DEFAULT_OPENCLAW_SESSION_IDLE_S, Secret
 from piotr_voice_agent_bridge.utterance import Utterance
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_BASE_URL = "http://127.0.0.1:18789/v1/chat/completions"
 DEFAULT_MODEL = "openclaw/voice"
+DEFAULT_SESSION_IDLE_S = DEFAULT_OPENCLAW_SESSION_IDLE_S
 OPENCLAW_TIMEOUT_S = 85.0
 _MAX_REPLY_BODY = 65536
+_MAX_DEVICE_SESSIONS = 128
+_MAX_DEVICE_KEY_LEN = 48
+_DEVICE_KEY_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
 
 SYSTEM_PROMPT = (
@@ -95,35 +103,81 @@ def _sanitize_context_field(value: str) -> str:
     return cleaned[:MAX_CONTEXT_FIELD_LEN]
 
 
+def _sanitize_device_id(satellite: str) -> str:
+    """Return a safe ASCII device token for OpenClaw session keys."""
+    cleaned = _DEVICE_KEY_RE.sub("_", satellite).strip("_-")
+    cleaned = cleaned[:_MAX_DEVICE_KEY_LEN].strip("_-")
+    return cleaned or "device"
+
+
+def _sanitized_speaker(utterance: Utterance) -> str | None:
+    if utterance.speaker is None:
+        return None
+    cleaned = _sanitize_context_field(utterance.speaker)
+    return cleaned or None
+
+
 def speaker_area_line(utterance: Utterance) -> str:
     """One bridge-built system line with speaker and area."""
-    if utterance.speaker is None:
-        speaker = "unknown (guest)"
-    else:
-        speaker = _sanitize_context_field(utterance.speaker) or "unknown (guest)"
+    speaker = _sanitized_speaker(utterance) or "unknown (guest)"
     area = _sanitize_context_field(utterance.area)
     return f"Speaker: {speaker}. Area: {area}."
 
 
-def system_content(utterance: Utterance) -> str:
-    return f"{SYSTEM_PROMPT}\n{speaker_area_line(utterance)}"
+def system_content(
+    utterance: Utterance,
+    *,
+    speaker_change_note: str | None = None,
+) -> str:
+    lines = [SYSTEM_PROMPT, speaker_area_line(utterance)]
+    if speaker_change_note is not None:
+        lines.append(speaker_change_note)
+    return "\n".join(lines)
 
 
-def messages_from_utterance(utterance: Utterance) -> list[dict[str, str]]:
-    """Build the chat-completions messages: system, history, latest text."""
-    messages = [{"role": "system", "content": system_content(utterance)}]
-    for turn in utterance.history:
-        messages.append({"role": turn.role, "content": turn.text})
-    messages.append({"role": "user", "content": utterance.text})
-    return messages
+def messages_from_utterance(
+    utterance: Utterance,
+    *,
+    speaker_change_note: str | None = None,
+) -> list[dict[str, str]]:
+    """Build the chat-completions messages: system and latest user text.
+
+    OpenClaw holds per-session history under the user key, so bridge-side
+    history is not resent.
+    """
+    return [
+        {
+            "role": "system",
+            "content": system_content(utterance, speaker_change_note=speaker_change_note),
+        },
+        {"role": "user", "content": utterance.text},
+    ]
 
 
-def chat_payload(utterance: Utterance, *, model: str = DEFAULT_MODEL) -> dict[str, object]:
-    return {
+def chat_payload(
+    utterance: Utterance,
+    *,
+    model: str = DEFAULT_MODEL,
+    session_key: str | None = None,
+    speaker_change_note: str | None = None,
+) -> dict[str, object]:
+    payload: dict[str, object] = {
         "model": model,
         "stream": False,
-        "messages": messages_from_utterance(utterance),
+        "messages": messages_from_utterance(utterance, speaker_change_note=speaker_change_note),
     }
+    if session_key is not None:
+        payload["user"] = session_key
+    return payload
+
+
+@dataclass(slots=True)
+class _DeviceSession:
+    session_key: str
+    base_key: str
+    last_request_at: float
+    last_known_speaker: str | None
+    collision_seq: int = 1
 
 
 def _require_loopback_url(base_url: str) -> tuple[str, str, int, str]:
@@ -274,22 +328,37 @@ class OpenclawBackend:
         api_key: Secret,
         model: str = DEFAULT_MODEL,
         timeout_s: float = OPENCLAW_TIMEOUT_S,
+        session_idle_s: float = DEFAULT_SESSION_IDLE_S,
         pending_limit: int = 32,
         clock: Clock | None = None,
+        wall_start: float | None = None,
     ) -> None:
         _require_loopback_url(base_url)
         if timeout_s <= 0:
             raise ValueError("timeout_s must be positive")
+        if (
+            isinstance(session_idle_s, bool)
+            or not math.isfinite(session_idle_s)
+            or session_idle_s <= 0
+        ):
+            raise ValueError("session_idle_s must be a positive finite number")
         if pending_limit <= 0:
             raise ValueError("pending_limit must be positive")
+        if wall_start is not None and (
+            isinstance(wall_start, bool) or not math.isfinite(wall_start)
+        ):
+            raise ValueError("wall_start must be a finite epoch timestamp")
         self._on_reply = on_reply
         self._on_failure = on_failure
         self._base_url = base_url
         self._api_key = api_key
         self._model = model
         self._timeout_s = timeout_s
+        self._session_idle_s = float(session_idle_s)
         self.pending_limit = pending_limit
         self._clock: Clock = clock if clock is not None else WallClock()
+        self._wall_start = time.time() if wall_start is None else float(wall_start)
+        self._clock_start = self._clock.now
         self._lock = threading.Lock()
         self._closed = False
         self._close_returned = False
@@ -297,6 +366,7 @@ class OpenclawBackend:
         self._handled: set[str] = set()
         self._workers: list[threading.Thread] = []
         self._connections: dict[str, list[http.client.HTTPConnection]] = {}
+        self._sessions: dict[str, _DeviceSession] = {}
         self._abort = threading.Event()
 
     def submit(self, utterance: Utterance) -> None:
@@ -309,17 +379,80 @@ class OpenclawBackend:
             if len(self._in_transit) >= self.pending_limit:
                 raise BackendRefused("openclaw pending queue is full")
             self._in_transit.add(utterance.utterance_id)
-            clock_deadline = self._clock.now + self._timeout_s
+            now = self._clock.now
+            clock_deadline = now + self._timeout_s
+            session_key, speaker_change_note = self._prepare_session(utterance, now)
             worker = threading.Thread(
                 target=self._post,
-                args=(utterance, clock_deadline),
+                args=(utterance, clock_deadline, session_key, speaker_change_note),
                 daemon=True,
                 name=f"openclaw-{utterance.utterance_id}",
             )
             self._workers.append(worker)
             worker.start()
 
-    def _post(self, utterance: Utterance, clock_deadline: float) -> None:
+    def _evict_if_full(self, now: float) -> None:
+        if len(self._sessions) < _MAX_DEVICE_SESSIONS:
+            return
+        expired = [
+            sat
+            for sat, sess in self._sessions.items()
+            if now - sess.last_request_at > self._session_idle_s
+        ]
+        for sat in expired:
+            del self._sessions[sat]
+        if len(self._sessions) >= _MAX_DEVICE_SESSIONS:
+            oldest = min(self._sessions, key=lambda sat: self._sessions[sat].last_request_at)
+            del self._sessions[oldest]
+
+    def _format_start_timestamp(self, now: float) -> str:
+        utc_epoch = self._wall_start + (now - self._clock_start)
+        return datetime.fromtimestamp(utc_epoch, tz=UTC).strftime("%Y%m%dT%H%M%SZ")
+
+    def _prepare_session(self, utterance: Utterance, now: float) -> tuple[str, str | None]:
+        """Return (session_key, speaker_change_note) under self._lock."""
+        existing = self._sessions.get(utterance.satellite)
+        current_speaker = _sanitized_speaker(utterance)
+        if existing is None or now - existing.last_request_at > self._session_idle_s:
+            if existing is None:
+                self._evict_if_full(now)
+            device = _sanitize_device_id(utterance.satellite)
+            base_key = f"voice-{device}-{self._format_start_timestamp(now)}"
+            if existing is not None and base_key == existing.base_key:
+                seq = existing.collision_seq + 1
+                session_key = f"{base_key}-{seq}"
+            else:
+                seq = 1
+                session_key = base_key
+            self._sessions[utterance.satellite] = _DeviceSession(
+                session_key=session_key,
+                base_key=base_key,
+                last_request_at=now,
+                last_known_speaker=current_speaker,
+                collision_seq=seq,
+            )
+            return session_key, None
+        existing.last_request_at = now
+        note: str | None = None
+        if current_speaker is not None:
+            if (
+                existing.last_known_speaker is not None
+                and current_speaker != existing.last_known_speaker
+            ):
+                note = (
+                    f"Speaker changed: now {current_speaker} "
+                    f"(previously {existing.last_known_speaker})."
+                )
+            existing.last_known_speaker = current_speaker
+        return existing.session_key, note
+
+    def _post(
+        self,
+        utterance: Utterance,
+        clock_deadline: float,
+        session_key: str,
+        speaker_change_note: str | None,
+    ) -> None:
         failure: FailureKind | None = None
         accepted = False
         handled = False
@@ -329,7 +462,13 @@ class OpenclawBackend:
             self._connections[utterance.utterance_id] = conn_holder
         try:
             try:
-                status, raw = self._post_with_deadline(utterance, clock_deadline, conn_holder)
+                status, raw = self._post_with_deadline(
+                    utterance,
+                    clock_deadline,
+                    conn_holder,
+                    session_key=session_key,
+                    speaker_change_note=speaker_change_note,
+                )
             except TimeoutError:
                 failure = "timeout"
             except _OversizeReply:
@@ -401,6 +540,9 @@ class OpenclawBackend:
         utterance: Utterance,
         clock_deadline: float,
         conn_holder: list[http.client.HTTPConnection],
+        *,
+        session_key: str,
+        speaker_change_note: str | None,
     ) -> tuple[int, bytes]:
         """Run the POST and expire it from this thread when the clock jumps."""
         result: list[tuple[int, bytes]] = []
@@ -412,7 +554,12 @@ class OpenclawBackend:
                 result.append(
                     post_chat_completions(
                         self._base_url,
-                        chat_payload(utterance, model=self._model),
+                        chat_payload(
+                            utterance,
+                            model=self._model,
+                            session_key=session_key,
+                            speaker_change_note=speaker_change_note,
+                        ),
                         self._api_key,
                         clock_deadline,
                         clock=self._clock,
@@ -489,3 +636,4 @@ class OpenclawBackend:
             self._in_transit.clear()
             self._handled.clear()
             self._connections.clear()
+            self._sessions.clear()

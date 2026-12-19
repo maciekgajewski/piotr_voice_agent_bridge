@@ -161,6 +161,7 @@ def test_openclaw_defaults(tmp_path: Path) -> None:
     assert config.openclaw.base_url == "http://127.0.0.1:18789/v1/chat/completions"
     assert config.openclaw.model == "openclaw/voice"
     assert config.openclaw.timeout_seconds == 85.0
+    assert config.openclaw.session_idle_seconds == 3600.0
     assert config.openclaw.api_key.get_secret_value() == "token-value"
 
 
@@ -590,3 +591,55 @@ def test_toml_overflowerror_is_config_error(
     monkeypatch.setattr(tomllib, "loads", _boom)
     with pytest.raises(ConfigError, match="invalid config.toml"):
         load_config(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("literal", "expected"),
+    [
+        ("1800", 1800.0),
+        ("3600", 3600.0),
+        ("0.5", 0.5),
+        ("7200.25", 7200.25),
+    ],
+)
+def test_openclaw_session_idle_seconds_valid(tmp_path: Path, literal: str, expected: float) -> None:
+    toml = f"""backend = "openclaw"
+
+[openclaw]
+session_idle_seconds = {literal}
+"""
+    _write_dir(tmp_path, toml, "OPENCLAW_TOKEN=token-value\n")
+    config = load_config(tmp_path)
+    assert config.openclaw is not None
+    assert config.openclaw.session_idle_seconds == expected
+
+
+@pytest.mark.parametrize(
+    ("literal", "forbidden_echo"),
+    [
+        ("0", "0"),
+        ("-60", "-60"),
+        ("-0.5", "-0.5"),
+        ("nan", "nan"),
+        ("inf", "inf"),
+        ("-inf", "-inf"),
+        ("true", "true"),
+        ("false", "false"),
+        ('"3600"', "3600"),
+        ('"secret-idle-value"', "secret-idle-value"),
+        ("[]", "[]"),
+        ("{}", "{}"),
+    ],
+)
+def test_openclaw_session_idle_seconds_invalid(
+    tmp_path: Path, literal: str, forbidden_echo: str
+) -> None:
+    toml = f"""backend = "openclaw"
+
+[openclaw]
+session_idle_seconds = {literal}
+"""
+    _write_dir(tmp_path, toml, "OPENCLAW_TOKEN=token-value\n")
+    with pytest.raises(ConfigError, match="openclaw.session_idle_seconds") as exc:
+        load_config(tmp_path)
+    assert forbidden_echo not in str(exc.value)

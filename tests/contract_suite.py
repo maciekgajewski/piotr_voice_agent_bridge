@@ -168,9 +168,10 @@ class BackendContractSuite:
 
         FakeBackend and Grok send the full utterance. Openclaw should
         override this and assert against the messages it actually posts:
-        the system prompt plus one sanitized Speaker/Area line, then
-        history, then the latest text. Satellite and follow_up are not
-        sent as their own fields.
+        the system prompt plus one sanitized Speaker/Area line (and an
+        optional speaker-change note), then the latest text, plus the
+        per-device session key in ``user``. Bridge history is not resent
+        because OpenClaw holds session history. ``follow_up`` is not sent.
         """
         assert harness.server.received[0] == utterance, (
             "full utterance (speaker Anna, follow_up, area, satellite) must reach the transport"
