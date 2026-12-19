@@ -1167,26 +1167,51 @@ def test_same_device_requests_are_ordered_other_devices_are_not() -> None:
     try:
         server.expect("a1", "Pierwsze.")
         server.expect("a2", "Drugie.")
+        server.expect("a3", "Trzecie.")
         server.expect("b1", "Inne.")
+        # Three same-device requests submitted back to back (two waiters).
         backend.submit(_utt("a1", satellite="sat-a", speaker="Maciej", text="Pierwsze."))
-        server.wait_received(1)
         backend.submit(_utt("a2", satellite="sat-a", speaker="Iza", text="Drugie."))
+        backend.submit(_utt("a3", satellite="sat-a", speaker="Maciej", text="Trzecie."))
         backend.submit(_utt("b1", satellite="sat-b", speaker="Iza", text="Inne."))
         # sat-b is not blocked by sat-a's in-flight request.
         server.wait_received(2)
         time.sleep(0.2)
-        texts = [u.text for u in server.received]
-        assert texts == ["Pierwsze.", "Inne."]
+        texts = sorted(u.text for u in server.received)
+        assert texts == ["Inne.", "Pierwsze."]
         server.emit_reply("b1", "Ok.")
         server.emit_reply("a1", "Ok.")
         server.wait_received(3)
         assert server.received[2].text == "Drugie."
         assert _system_lines(server)[-1] == "Speaker changed: now Iza (previously Maciej)."
+        assert _system_lines(server)[-1] == "Speaker changed: now Iza (previously Maciej)."
         server.emit_reply("a2", "Ok.")
-        collected.wait_replies(3)
+        server.wait_received(4)
+        assert server.received[3].text == "Trzecie."
+        assert _system_lines(server)[-1] == "Speaker changed: now Maciej (previously Iza)."
+        server.emit_reply("a3", "Ok.")
+        collected.wait_replies(4)
         with backend._lock:
-            assert backend._device_locks == {}
-            assert backend._device_users == {}
+            assert backend._device_queues == {}
+    finally:
+        backend.close()
+        server.close()
+
+
+def test_close_does_not_send_queued_same_device_request() -> None:
+    on_reply, on_failure, collected = collect_events()
+    server = FakeOpenclawServer(gate_open=True, auto_reply=None)
+    backend = _make_backend(on_reply, on_failure, server.url)
+    try:
+        server.expect("a1", "Pierwsze.")
+        backend.submit(_utt("a1", satellite="sat-a", text="Pierwsze."))
+        backend.submit(_utt("a2", satellite="sat-a", text="Drugie."))
+        server.wait_received(1)
+        backend.close()
+        time.sleep(0.2)
+        assert [u.text for u in server.received] == ["Pierwsze."]
+        assert collected.replies == []
+        assert collected.failures == []
     finally:
         backend.close()
         server.close()

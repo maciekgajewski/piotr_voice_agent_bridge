@@ -57,3 +57,11 @@
   devices, and the lock table empties afterwards. The two contract tests
   that need two requests in flight now use two satellites.
 - `make check`: 252 passed, 4 skipped; ruff and pyright clean.
+
+- Codex read-only review, round 1 (\`81ac27b\`). P1: a \`threading.Lock\` is
+  not FIFO, so same-device turns could be reordered. P2: a waiter that got
+  the lock after \`close()\` could still send. Fixed both: a per-device FIFO
+  queue filled in \`submit()\` order plus a condition variable, and close is
+  checked before a waiter's turn starts. Tests: three back-to-back
+  same-device requests (two waiters) arrive in order, and a queued request
+  is not sent after \`close()\`. \`make check\`: 253 passed, 4 skipped.

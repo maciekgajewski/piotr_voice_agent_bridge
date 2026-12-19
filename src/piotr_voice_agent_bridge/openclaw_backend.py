@@ -21,6 +21,7 @@ import re
 import socket
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -384,11 +385,12 @@ class OpenclawBackend:
         self._sessions: dict[str, _DeviceSession] = {}
         self._last_session_ts = ""
         self._same_second_counts: dict[str, int] = {}
-        # Per-device FIFO-ish serialization: one request per satellite at a
-        # time. Entries exist only while a request for that device is
-        # waiting or in flight, so this stays bounded by pending_limit.
-        self._device_locks: dict[str, threading.Lock] = {}
-        self._device_users: dict[str, int] = {}
+        # Per-device FIFO of outstanding utterance ids, appended in submit()
+        # order. Only the head of a device's queue may prepare and send.
+        # Entries exist only while a request is waiting or in flight, so this
+        # stays bounded by pending_limit.
+        self._device_queues: dict[str, deque[str]] = {}
+        self._turn = threading.Condition(self._lock)
         self._abort = threading.Event()
 
     def submit(self, utterance: Utterance) -> None:
@@ -402,6 +404,9 @@ class OpenclawBackend:
                 raise BackendRefused("openclaw pending queue is full")
             self._in_transit.add(utterance.utterance_id)
             clock_deadline = self._clock.now + self._timeout_s
+            self._device_queues.setdefault(utterance.satellite, deque()).append(
+                utterance.utterance_id
+            )
             worker = threading.Thread(
                 target=self._post,
                 args=(utterance, clock_deadline),
@@ -465,36 +470,36 @@ class OpenclawBackend:
             existing.last_known_speaker = current_speaker
         return existing.session_key, note
 
-    def _acquire_device(self, satellite: str, clock_deadline: float) -> threading.Lock:
-        """Wait for this device's turn; raise TimeoutError at the deadline."""
-        with self._lock:
-            lock = self._device_locks.get(satellite)
-            if lock is None:
-                lock = threading.Lock()
-                self._device_locks[satellite] = lock
-            self._device_users[satellite] = self._device_users.get(satellite, 0) + 1
-        wall_deadline = time.monotonic() + max(clock_deadline - self._clock.now, 0.0)
-        while not lock.acquire(timeout=0.02):
-            if (
-                self._abort.is_set()
-                or self._clock.now >= clock_deadline
-                or time.monotonic() >= wall_deadline
-            ):
-                self._release_device(satellite, lock, held=False)
-                raise TimeoutError("openclaw device turn timed out")
-        return lock
+    def _acquire_device(self, utterance: Utterance, clock_deadline: float) -> None:
+        """Wait until this utterance heads its device queue.
 
-    def _release_device(self, satellite: str, lock: threading.Lock, *, held: bool) -> None:
-        if held:
-            lock.release()
-        with self._lock:
-            users = self._device_users.get(satellite, 0) - 1
-            if users > 0:
-                self._device_users[satellite] = users
-            else:
-                self._device_users.pop(satellite, None)
-                if self._device_locks.get(satellite) is lock:
-                    del self._device_locks[satellite]
+        Raises TimeoutError at the deadline or on close, after leaving the
+        queue, so nothing is prepared or sent.
+        """
+        wall_deadline = time.monotonic() + max(clock_deadline - self._clock.now, 0.0)
+        with self._turn:
+            while True:
+                if (
+                    self._abort.is_set()
+                    or self._clock.now >= clock_deadline
+                    or time.monotonic() >= wall_deadline
+                ):
+                    self._leave_device_locked(utterance)
+                    raise TimeoutError("openclaw device turn timed out")
+                if self._device_queues[utterance.satellite][0] == utterance.utterance_id:
+                    return
+                self._turn.wait(timeout=0.02)
+
+    def _leave_device_locked(self, utterance: Utterance) -> None:
+        queue = self._device_queues.get(utterance.satellite)
+        if queue is not None:
+            try:
+                queue.remove(utterance.utterance_id)
+            except ValueError:
+                pass
+            if not queue:
+                del self._device_queues[utterance.satellite]
+        self._turn.notify_all()
 
     def _post(self, utterance: Utterance, clock_deadline: float) -> None:
         failure: FailureKind | None = None
@@ -503,7 +508,7 @@ class OpenclawBackend:
         text = ""
         status = 0
         sent = [False]
-        device_lock: threading.Lock | None = None
+        has_turn = False
         created: _DeviceSession | None = None
         snapshot: _DeviceSession | None = None
         conn_holder: list[http.client.HTTPConnection] = []
@@ -511,7 +516,8 @@ class OpenclawBackend:
             self._connections[utterance.utterance_id] = conn_holder
         try:
             try:
-                device_lock = self._acquire_device(utterance.satellite, clock_deadline)
+                self._acquire_device(utterance, clock_deadline)
+                has_turn = True
                 with self._lock:
                     previous = self._sessions.get(utterance.satellite)
                     snapshot = replace(previous) if previous is not None else None
@@ -590,8 +596,9 @@ class OpenclawBackend:
                             del self._sessions[utterance.satellite]
                         else:
                             self._sessions[utterance.satellite] = snapshot
-            if device_lock is not None:
-                self._release_device(utterance.satellite, device_lock, held=True)
+            if has_turn:
+                with self._turn:
+                    self._leave_device_locked(utterance)
             with self._lock:
                 self._in_transit.discard(utterance.utterance_id)
                 self._connections.pop(utterance.utterance_id, None)
