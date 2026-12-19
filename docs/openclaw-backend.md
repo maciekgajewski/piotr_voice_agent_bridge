@@ -88,6 +88,10 @@ service, and it does not read its files.
   note or clear the last known speaker (`A -> unknown -> A` adds no
   note; `A -> unknown -> B` adds `Speaker changed: now B (previously A).`).
   The first message of a session gets no note.
+- Requests from one device are sent one at a time, in order; other
+  devices are not blocked. If a request certainly never reached openclaw
+  (connect failure, or a 4xx answer), the device's session state is rolled
+  back. After an ambiguous failure (timeout, 5xx) the state is kept.
 
 ## Setting up openclaw (M-3)
 

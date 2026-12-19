@@ -77,3 +77,38 @@ changes within a session. OpenClaw backend only.
   validation.
 - `make check` passes (ruff check, ruff format, pyright, pytest).
 - Independent read-only Codex review completed and P1/in-scope P2 fixed.
+
+## Addendum (2026-12-19): review follow-up
+
+Two should-fixes from the independent review of PR #9, plus one nit.
+
+1. **Roll back state for undelivered requests.** Session state (new key,
+   last known speaker, `last_request_at`) is now prepared in the worker,
+   right before the POST, and a snapshot of the previous state is kept.
+   The whole snapshot is restored when openclaw certainly never ran the
+   turn:
+   - nothing was written to the socket (connect refused, connect error,
+     deadline reached before sending), or
+   - openclaw answered 4xx (rejected before the agent ran).
+
+   Everything else is ambiguous and keeps the state: timeouts or read
+   errors after sending, 5xx, invalid or oversize 200 bodies. openclaw may
+   have stored that turn, so the next request may say "previously A".
+   `last_request_at` is restored with the rest. An undelivered request is
+   not activity openclaw saw, so it should not extend the idle window, and
+   a failed first request leaves no session behind.
+2. **Same-device ordering.** Each satellite has a `threading.Lock`. A
+   worker holds it from state preparation through the end of its POST, so
+   a device's turns reach openclaw one at a time and in order. Other
+   devices are not blocked. Waiting for the lock counts toward the 85 s
+   deadline and ends as `timeout`, with no state change. Lock entries are
+   reference-counted and removed when no request for that device is waiting
+   or in flight, so the lock table is bounded by `pending_limit`. Session
+   eviction is unchanged. (The backend uses threads, not asyncio, so the
+   lock is a threading lock.)
+3. **Nit: same-second key reuse after a restart. Accepted, not changed.**
+   The counter lives only in memory. A reused key needs the bridge to
+   restart and the same device to start a new session in the same UTC
+   second as before the restart. systemd waits 5 s before a restart
+   (`RestartSec=5`), so this can't happen in practice, and adding a random
+   part would make the key format harder to read.

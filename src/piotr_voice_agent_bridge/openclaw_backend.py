@@ -22,7 +22,7 @@ import socket
 import threading
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Protocol
 from urllib.parse import urlparse
@@ -252,8 +252,13 @@ def post_chat_completions(
     clock: Clock,
     conn_holder: list[http.client.HTTPConnection],
     max_body: int = _MAX_REPLY_BODY,
+    sent: list[bool] | None = None,
 ) -> tuple[int, bytes]:
     """POST once and return ``(status, body)``.
+
+    ``sent``, if given, becomes ``[True]`` just before the request
+    is written, so a caller can tell a failure that openclaw certainly
+    never saw (connect error) from an ambiguous one.
 
     ``deadline`` is a *clock* deadline (``clock.now``). A wall-time bound
     starts here as well, so a real hang still expires if the clock is frozen.
@@ -287,6 +292,8 @@ def post_chat_completions(
         if left <= 0:
             raise TimeoutError("openclaw POST timed out")
         conn.sock.settimeout(left)  # type: ignore[union-attr]
+        if sent is not None:
+            sent[0] = True
         conn.request("POST", path, body=body, headers=headers)
         left = remaining()
         if left <= 0:
@@ -377,6 +384,11 @@ class OpenclawBackend:
         self._sessions: dict[str, _DeviceSession] = {}
         self._last_session_ts = ""
         self._same_second_counts: dict[str, int] = {}
+        # Per-device FIFO-ish serialization: one request per satellite at a
+        # time. Entries exist only while a request for that device is
+        # waiting or in flight, so this stays bounded by pending_limit.
+        self._device_locks: dict[str, threading.Lock] = {}
+        self._device_users: dict[str, int] = {}
         self._abort = threading.Event()
 
     def submit(self, utterance: Utterance) -> None:
@@ -389,12 +401,10 @@ class OpenclawBackend:
             if len(self._in_transit) >= self.pending_limit:
                 raise BackendRefused("openclaw pending queue is full")
             self._in_transit.add(utterance.utterance_id)
-            now = self._clock.now
-            clock_deadline = now + self._timeout_s
-            session_key, speaker_change_note = self._prepare_session(utterance, now)
+            clock_deadline = self._clock.now + self._timeout_s
             worker = threading.Thread(
                 target=self._post,
-                args=(utterance, clock_deadline, session_key, speaker_change_note),
+                args=(utterance, clock_deadline),
                 daemon=True,
                 name=f"openclaw-{utterance.utterance_id}",
             )
@@ -455,28 +465,67 @@ class OpenclawBackend:
             existing.last_known_speaker = current_speaker
         return existing.session_key, note
 
-    def _post(
-        self,
-        utterance: Utterance,
-        clock_deadline: float,
-        session_key: str,
-        speaker_change_note: str | None,
-    ) -> None:
+    def _acquire_device(self, satellite: str, clock_deadline: float) -> threading.Lock:
+        """Wait for this device's turn; raise TimeoutError at the deadline."""
+        with self._lock:
+            lock = self._device_locks.get(satellite)
+            if lock is None:
+                lock = threading.Lock()
+                self._device_locks[satellite] = lock
+            self._device_users[satellite] = self._device_users.get(satellite, 0) + 1
+        wall_deadline = time.monotonic() + max(clock_deadline - self._clock.now, 0.0)
+        while not lock.acquire(timeout=0.02):
+            if (
+                self._abort.is_set()
+                or self._clock.now >= clock_deadline
+                or time.monotonic() >= wall_deadline
+            ):
+                self._release_device(satellite, lock, held=False)
+                raise TimeoutError("openclaw device turn timed out")
+        return lock
+
+    def _release_device(self, satellite: str, lock: threading.Lock, *, held: bool) -> None:
+        if held:
+            lock.release()
+        with self._lock:
+            users = self._device_users.get(satellite, 0) - 1
+            if users > 0:
+                self._device_users[satellite] = users
+            else:
+                self._device_users.pop(satellite, None)
+                if self._device_locks.get(satellite) is lock:
+                    del self._device_locks[satellite]
+
+    def _post(self, utterance: Utterance, clock_deadline: float) -> None:
         failure: FailureKind | None = None
         accepted = False
         handled = False
         text = ""
+        status = 0
+        sent = [False]
+        device_lock: threading.Lock | None = None
+        created: _DeviceSession | None = None
+        snapshot: _DeviceSession | None = None
         conn_holder: list[http.client.HTTPConnection] = []
         with self._lock:
             self._connections[utterance.utterance_id] = conn_holder
         try:
             try:
+                device_lock = self._acquire_device(utterance.satellite, clock_deadline)
+                with self._lock:
+                    previous = self._sessions.get(utterance.satellite)
+                    snapshot = replace(previous) if previous is not None else None
+                    session_key, speaker_change_note = self._prepare_session(
+                        utterance, self._clock.now
+                    )
+                    created = self._sessions[utterance.satellite]
                 status, raw = self._post_with_deadline(
                     utterance,
                     clock_deadline,
                     conn_holder,
                     session_key=session_key,
                     speaker_change_note=speaker_change_note,
+                    sent=sent,
                 )
             except TimeoutError:
                 failure = "timeout"
@@ -529,6 +578,20 @@ class OpenclawBackend:
                 type(exc).__name__,
             )
         finally:
+            # Roll back session state only when openclaw certainly never ran
+            # this turn: nothing was written (connect error), or it answered
+            # 4xx (rejected before the agent ran). Timeouts, read errors and
+            # 5xx after sending are ambiguous, so the state is kept.
+            not_delivered = not accepted and (not sent[0] or 400 <= status < 500)
+            if created is not None and not_delivered:
+                with self._lock:
+                    if self._sessions.get(utterance.satellite) is created:
+                        if snapshot is None:
+                            del self._sessions[utterance.satellite]
+                        else:
+                            self._sessions[utterance.satellite] = snapshot
+            if device_lock is not None:
+                self._release_device(utterance.satellite, device_lock, held=True)
             with self._lock:
                 self._in_transit.discard(utterance.utterance_id)
                 self._connections.pop(utterance.utterance_id, None)
@@ -552,6 +615,7 @@ class OpenclawBackend:
         *,
         session_key: str,
         speaker_change_note: str | None,
+        sent: list[bool],
     ) -> tuple[int, bytes]:
         """Run the POST and expire it from this thread when the clock jumps."""
         result: list[tuple[int, bytes]] = []
@@ -573,6 +637,7 @@ class OpenclawBackend:
                         clock_deadline,
                         clock=self._clock,
                         conn_holder=conn_holder,
+                        sent=sent,
                     )
                 )
             except BaseException as exc:

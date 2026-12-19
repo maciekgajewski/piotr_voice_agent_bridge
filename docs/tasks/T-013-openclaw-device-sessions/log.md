@@ -41,3 +41,19 @@
   `collision_seq` from `_DeviceSession`), plus a unit test covering same-second
   eviction.
 - Re-ran `make check` and pushed `t013-openclaw-device-sessions` for PR.
+
+## 2026-12-19 (follow-up)
+
+- PR #9 was merged as `35f58ec` and deployed by the manager. Its live check
+  passed: two requests with the same `user` value, and the second remembered
+  the first.
+- Follow-up branch `t013-followup-review-fixes` (worktree off `35f58ec`).
+  Session state is now prepared in the worker, with a rollback for
+  undelivered requests (connect failure or 4xx). Requests are serialized
+  per device with a reference-counted lock. The restart nit is documented as
+  accepted. See the plan addendum.
+- Tests: rollback after a connect-refused POST and after a 4xx; state kept
+  after an ambiguous 5xx; same-device ordering with no blocking across
+  devices, and the lock table empties afterwards. The two contract tests
+  that need two requests in flight now use two satellites.
+- `make check`: 252 passed, 4 skipped; ruff and pyright clean.
