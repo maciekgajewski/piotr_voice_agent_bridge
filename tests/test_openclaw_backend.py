@@ -1274,11 +1274,11 @@ def test_unexpected_acquire_error_does_not_block_the_device() -> None:
     original = backend._acquire_device
     calls = [0]
 
-    def flaky(utterance: Utterance, clock_deadline: float) -> None:
+    def flaky(utterance: Utterance, clock_deadline: float, wall_deadline: float) -> None:
         calls[0] += 1
         if calls[0] == 1:
             raise RuntimeError("boom")
-        original(utterance, clock_deadline)
+        original(utterance, clock_deadline, wall_deadline)
 
     backend._acquire_device = flaky  # type: ignore[method-assign]
     try:

@@ -88,3 +88,11 @@
   - a read failure after send keeps the state (speaker note and session key
     checked on the next turn).
 - `make check`: 258 passed, 4 skipped; ruff and pyright clean.
+
+- Codex read-only review (`e35b45d`) found two P2s, both fixed:
+  - With a frozen injected clock, waiting in the queue could restart the
+    wall-time budget. One wall deadline is now captured at submit and used
+    for both the queue wait and the POST.
+  - A 4xx at the deadline was reported as `refused`. It is reported as
+    `timeout` again; the observed status is kept separately so rollback
+    still applies.

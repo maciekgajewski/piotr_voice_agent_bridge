@@ -404,12 +404,14 @@ class OpenclawBackend:
                 raise BackendRefused("openclaw pending queue is full")
             self._in_transit.add(utterance.utterance_id)
             clock_deadline = self._clock.now + self._timeout_s
+            # One wall-time budget from submit covers queueing and the POST.
+            wall_deadline = time.monotonic() + self._timeout_s
             self._device_queues.setdefault(utterance.satellite, deque()).append(
                 utterance.utterance_id
             )
             worker = threading.Thread(
                 target=self._post,
-                args=(utterance, clock_deadline),
+                args=(utterance, clock_deadline, wall_deadline),
                 daemon=True,
                 name=f"openclaw-{utterance.utterance_id}",
             )
@@ -477,13 +479,14 @@ class OpenclawBackend:
             existing.last_known_speaker = current_speaker
         return existing.session_key, note
 
-    def _acquire_device(self, utterance: Utterance, clock_deadline: float) -> None:
+    def _acquire_device(
+        self, utterance: Utterance, clock_deadline: float, wall_deadline: float
+    ) -> None:
         """Wait until this utterance heads its device queue.
 
         Raises TimeoutError at the deadline or on close, after leaving the
         queue, so nothing is prepared or sent.
         """
-        wall_deadline = time.monotonic() + max(clock_deadline - self._clock.now, 0.0)
         with self._turn:
             while True:
                 if (
@@ -509,13 +512,14 @@ class OpenclawBackend:
                 del self._device_queues[utterance.satellite]
         self._turn.notify_all()
 
-    def _post(self, utterance: Utterance, clock_deadline: float) -> None:
+    def _post(self, utterance: Utterance, clock_deadline: float, wall_deadline: float) -> None:
         failure: FailureKind | None = None
         accepted = False
         handled = False
         text = ""
         status = 0
         sent = [False]
+        observed_status = [0]
         created: _DeviceSession | None = None
         snapshot: _DeviceSession | None = None
         conn_holder: list[http.client.HTTPConnection] = []
@@ -523,7 +527,7 @@ class OpenclawBackend:
             self._connections[utterance.utterance_id] = conn_holder
         try:
             try:
-                self._acquire_device(utterance, clock_deadline)
+                self._acquire_device(utterance, clock_deadline, wall_deadline)
                 with self._lock:
                     previous = self._sessions.get(utterance.satellite)
                     snapshot = replace(previous) if previous is not None else None
@@ -538,6 +542,8 @@ class OpenclawBackend:
                     session_key=session_key,
                     speaker_change_note=speaker_change_note,
                     sent=sent,
+                    observed_status=observed_status,
+                    wall_deadline=wall_deadline,
                 )
             except TimeoutError:
                 failure = "timeout"
@@ -594,7 +600,8 @@ class OpenclawBackend:
             # this turn: nothing was written (connect error), or it answered
             # 4xx (rejected before the agent ran). Timeouts, read errors and
             # 5xx after sending are ambiguous, so the state is kept.
-            not_delivered = not accepted and (not sent[0] or 400 <= status < 500)
+            code = status or observed_status[0]
+            not_delivered = not accepted and (not sent[0] or 400 <= code < 500)
             if created is not None and not_delivered:
                 with self._lock:
                     if self._sessions.get(utterance.satellite) is created:
@@ -630,6 +637,8 @@ class OpenclawBackend:
         session_key: str,
         speaker_change_note: str | None,
         sent: list[bool],
+        observed_status: list[int],
+        wall_deadline: float,
     ) -> tuple[int, bytes]:
         """Run the POST and expire it from this thread when the clock jumps."""
         result: list[tuple[int, bytes]] = []
@@ -662,7 +671,6 @@ class OpenclawBackend:
         worker = threading.Thread(
             target=run, daemon=True, name=f"openclaw-http-{utterance.utterance_id}"
         )
-        wall_deadline = time.monotonic() + max(clock_deadline - self._clock.now, 0.0)
         worker.start()
 
         def expired() -> bool:
@@ -676,10 +684,9 @@ class OpenclawBackend:
                 while not finished.wait(timeout=0.02):
                     _abort_connections(conn_holder)
                 break
-        if result and 400 <= result[0][0] < 500:
-            # A definite rejection wins over a deadline hit in the same tick,
-            # so the caller can still roll back the undelivered turn.
-            return result[0]
+        if result:
+            # Kept for rollback even if the deadline below wins the race.
+            observed_status[0] = result[0][0]
         if expired() or self._abort.is_set():
             raise TimeoutError("openclaw POST timed out")
         if errors:
