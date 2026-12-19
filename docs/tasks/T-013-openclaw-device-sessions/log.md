@@ -71,3 +71,20 @@
   rollback still applies. The ordering test now waits for the workers to
   clean up their queues instead of racing them. Stopped after the second
   round, as agreed.
+
+- Manager review of PR #10 approved it with two should-fixes, both done:
+  - close() race: the queue wait loop now also checks `_closed`, and
+    close() sets `_abort` while holding the lock.
+  - Queue leak: `_post` always leaves its device queue in `finally`. If
+    `worker.start()` fails, `submit` undoes the `_workers`, `_in_transit`
+    and queue entries, then raises `BackendError`.
+- Nits: close() clears `_device_queues`.
+- New tests:
+  - no send after close has started (the `_closed`-before-`_abort`
+    interleaving);
+  - an unexpected error in acquire, then in thread start, each followed by
+    a successful next turn from the same device;
+  - a queued timeout rolls back while a timeout after send keeps the state;
+  - a read failure after send keeps the state (speaker note and session key
+    checked on the next turn).
+- `make check`: 258 passed, 4 skipped; ruff and pyright clean.

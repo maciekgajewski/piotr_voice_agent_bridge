@@ -414,7 +414,14 @@ class OpenclawBackend:
                 name=f"openclaw-{utterance.utterance_id}",
             )
             self._workers.append(worker)
-            worker.start()
+            try:
+                worker.start()
+            except Exception:
+                # Undo the registration so the device queue is not blocked.
+                self._workers.remove(worker)
+                self._in_transit.discard(utterance.utterance_id)
+                self._leave_device_locked(utterance)
+                raise BackendError("failed to start openclaw worker") from None
 
     def _evict_if_full(self, now: float) -> None:
         if len(self._sessions) < _MAX_DEVICE_SESSIONS:
@@ -480,7 +487,8 @@ class OpenclawBackend:
         with self._turn:
             while True:
                 if (
-                    self._abort.is_set()
+                    self._closed
+                    or self._abort.is_set()
                     or self._clock.now >= clock_deadline
                     or time.monotonic() >= wall_deadline
                 ):
@@ -508,7 +516,6 @@ class OpenclawBackend:
         text = ""
         status = 0
         sent = [False]
-        has_turn = False
         created: _DeviceSession | None = None
         snapshot: _DeviceSession | None = None
         conn_holder: list[http.client.HTTPConnection] = []
@@ -517,7 +524,6 @@ class OpenclawBackend:
         try:
             try:
                 self._acquire_device(utterance, clock_deadline)
-                has_turn = True
                 with self._lock:
                     previous = self._sessions.get(utterance.satellite)
                     snapshot = replace(previous) if previous is not None else None
@@ -596,9 +602,10 @@ class OpenclawBackend:
                             del self._sessions[utterance.satellite]
                         else:
                             self._sessions[utterance.satellite] = snapshot
-            if has_turn:
-                with self._turn:
-                    self._leave_device_locked(utterance)
+            # Always leave the device queue (a no-op if acquire already did),
+            # so an unexpected error can never block later turns.
+            with self._turn:
+                self._leave_device_locked(utterance)
             with self._lock:
                 self._in_transit.discard(utterance.utterance_id)
                 self._connections.pop(utterance.utterance_id, None)
@@ -709,7 +716,7 @@ class OpenclawBackend:
             self._closed = True
             workers, self._workers = self._workers, []
             holders = [list(holder) for holder in self._connections.values()]
-        self._abort.set()
+            self._abort.set()
         for holder in holders:
             _abort_connections(holder)
         me = threading.current_thread()
@@ -723,4 +730,5 @@ class OpenclawBackend:
             self._connections.clear()
             self._sessions.clear()
             self._same_second_counts.clear()
+            self._device_queues.clear()
             self._last_session_ts = ""
