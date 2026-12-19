@@ -119,6 +119,40 @@ class TestOpenclawContract(BackendContractSuite):
             arm_transport_error=server.arm_error,
         )
 
+    # Openclaw serializes requests per device (T-013 follow-up), so the two
+    # contract tests that need two requests in flight at once use two
+    # satellites here. Same-device ordering has its own test below.
+    def test_out_of_order_replies_keep_their_ids(self) -> None:
+        with self._running() as (harness, collected):
+            harness.backend.submit(sample_utterance("utt-1", text="Pierwsza."))
+            harness.backend.submit(
+                replace(sample_utterance("utt-2", text="Druga."), satellite="hall")
+            )
+            harness.server.gate.open()
+            harness.server.wait_received(2)
+            harness.emit_reply("utt-2", "Druga odpowiedź.")
+            collected.wait_replies(1)
+            assert collected.replies == [("utt-2", "Druga odpowiedź.")]
+            harness.emit_reply("utt-1", self.reply_text)
+            collected.wait_replies(2)
+            assert collected.replies == [
+                ("utt-2", "Druga odpowiedź."),
+                ("utt-1", self.reply_text),
+            ]
+
+    def test_close_abandons_pending(self) -> None:
+        with self._running() as (harness, collected):
+            harness.backend.submit(sample_utterance("utt-1"))
+            harness.backend.submit(replace(sample_utterance("utt-2"), satellite="hall"))
+            harness.server.gate.open()
+            harness.server.wait_received(2)
+            harness.backend.close()
+            harness.emit_reply("utt-1", self.reply_text)
+            harness.emit_failure("utt-2", "timeout")
+            collected.wait_quiet()
+            assert collected.replies == []
+            assert collected.failures == []
+
     def assert_received_payload(self, harness: BackendHarness, utterance: object) -> None:
         server = harness.server
         assert isinstance(server, FakeOpenclawServer)
@@ -1043,6 +1077,303 @@ def test_same_second_eviction_does_not_reuse_expired_session_key() -> None:
         msgs = server.payloads[-1]["messages"]
         assert isinstance(msgs, list)
         assert "Speaker changed:" not in msgs[0]["content"]
+    finally:
+        backend.close()
+        server.close()
+
+
+def _dead_loopback_url() -> str:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = int(sock.getsockname()[1])
+    sock.close()
+    assert port != 18789
+    return f"http://127.0.0.1:{port}/v1/chat/completions"
+
+
+def _system_lines(server: FakeOpenclawServer) -> list[str]:
+    msgs = server.payloads[-1]["messages"]
+    assert isinstance(msgs, list)
+    content = msgs[0]["content"]
+    assert isinstance(content, str)
+    return content.splitlines()
+
+
+def test_undelivered_post_rolls_back_session_state() -> None:
+    on_reply, on_failure, collected = collect_events()
+    server = FakeOpenclawServer(gate_open=True)
+    clock = TestClock()
+    backend = _make_backend(
+        on_reply, on_failure, _dead_loopback_url(), clock=clock, wall_start=1797667200.0
+    )
+    try:
+        # Connect refused: openclaw never saw it, so the session is rolled back.
+        backend.submit(_utt("u1", satellite="pe-01", speaker="Maciej"))
+        collected.wait_failures(1)
+        assert collected.failures == [("u1", "unreachable")]
+        backend._base_url = server.url
+        clock.advance(60)
+        backend.submit(_utt("u2", satellite="pe-01", speaker="Iza"))
+        server.wait_received(1)
+        collected.wait_replies(1)
+        assert _system_lines(server) == [SYSTEM_PROMPT, "Speaker: Iza. Area: kitchen."]
+        assert server.payloads[-1]["user"] == "voice-pe-01-20261219T080100Z"
+
+        # A 4xx answer is also "not delivered": the speaker stays Iza.
+        clock.advance(60)
+        server.fixed_status = 401
+        backend.submit(_utt("u3", satellite="pe-01", speaker="Maciej"))
+        collected.wait_failures(2)
+        clock.advance(60)
+        backend.submit(_utt("u4", satellite="pe-01", speaker="Iza"))
+        server.wait_received(3)
+        collected.wait_replies(2)
+        assert _system_lines(server) == [SYSTEM_PROMPT, "Speaker: Iza. Area: kitchen."]
+        assert server.payloads[-1]["user"] == "voice-pe-01-20261219T080100Z"
+    finally:
+        backend.close()
+        server.close()
+
+
+def test_ambiguous_failure_keeps_session_state() -> None:
+    on_reply, on_failure, collected = collect_events()
+    server = FakeOpenclawServer(gate_open=True)
+    clock = TestClock()
+    backend = _make_backend(on_reply, on_failure, server.url, clock=clock, wall_start=1797667200.0)
+    try:
+        backend.submit(_utt("u1", satellite="pe-01", speaker="Iza"))
+        server.wait_received(1)
+        collected.wait_replies(1)
+        # 5xx after the request was sent: openclaw may have run the turn.
+        clock.advance(60)
+        server.fixed_status = 500
+        backend.submit(_utt("u2", satellite="pe-01", speaker="Maciej"))
+        collected.wait_failures(1)
+        clock.advance(60)
+        backend.submit(_utt("u3", satellite="pe-01", speaker="Iza"))
+        server.wait_received(3)
+        collected.wait_replies(2)
+        assert _system_lines(server)[-1] == "Speaker changed: now Iza (previously Maciej)."
+        assert server.payloads[-1]["user"] == server.payloads[0]["user"]
+    finally:
+        backend.close()
+        server.close()
+
+
+def test_same_device_requests_are_ordered_other_devices_are_not() -> None:
+    on_reply, on_failure, collected = collect_events()
+    server = FakeOpenclawServer(gate_open=True, auto_reply=None)
+    backend = _make_backend(on_reply, on_failure, server.url, wall_start=1797667200.0)
+    try:
+        server.expect("a1", "Pierwsze.")
+        server.expect("a2", "Drugie.")
+        server.expect("a3", "Trzecie.")
+        server.expect("b1", "Inne.")
+        # Three same-device requests submitted back to back (two waiters).
+        backend.submit(_utt("a1", satellite="sat-a", speaker="Maciej", text="Pierwsze."))
+        backend.submit(_utt("a2", satellite="sat-a", speaker="Iza", text="Drugie."))
+        backend.submit(_utt("a3", satellite="sat-a", speaker="Maciej", text="Trzecie."))
+        backend.submit(_utt("b1", satellite="sat-b", speaker="Iza", text="Inne."))
+        # sat-b is not blocked by sat-a's in-flight request.
+        server.wait_received(2)
+        time.sleep(0.2)
+        texts = sorted(u.text for u in server.received)
+        assert texts == ["Inne.", "Pierwsze."]
+        server.emit_reply("b1", "Ok.")
+        server.emit_reply("a1", "Ok.")
+        server.wait_received(3)
+        assert server.received[2].text == "Drugie."
+        assert _system_lines(server)[-1] == "Speaker changed: now Iza (previously Maciej)."
+        assert _system_lines(server)[-1] == "Speaker changed: now Iza (previously Maciej)."
+        server.emit_reply("a2", "Ok.")
+        server.wait_received(4)
+        assert server.received[3].text == "Trzecie."
+        assert _system_lines(server)[-1] == "Speaker changed: now Maciej (previously Iza)."
+        server.emit_reply("a3", "Ok.")
+        collected.wait_replies(4)
+        # Workers leave their queue after the reply callback; wait for that.
+        deadline = time.monotonic() + 2.0
+        while True:
+            with backend._lock:
+                if backend._device_queues == {}:
+                    break
+            assert time.monotonic() < deadline, "device queues were not cleaned up"
+            time.sleep(0.01)
+    finally:
+        backend.close()
+        server.close()
+
+
+def test_close_does_not_send_queued_same_device_request() -> None:
+    on_reply, on_failure, collected = collect_events()
+    server = FakeOpenclawServer(gate_open=True, auto_reply=None)
+    backend = _make_backend(on_reply, on_failure, server.url)
+    try:
+        server.expect("a1", "Pierwsze.")
+        backend.submit(_utt("a1", satellite="sat-a", text="Pierwsze."))
+        backend.submit(_utt("a2", satellite="sat-a", text="Drugie."))
+        server.wait_received(1)
+        backend.close()
+        time.sleep(0.2)
+        assert [u.text for u in server.received] == ["Pierwsze."]
+        assert collected.replies == []
+        assert collected.failures == []
+    finally:
+        backend.close()
+        server.close()
+
+
+def _drop_after_request_url() -> tuple[str, threading.Thread]:
+    """One-shot server that reads the request, then closes without replying."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = int(sock.getsockname()[1])
+    assert port != 18789
+    sock.listen(1)
+
+    def serve() -> None:
+        try:
+            sock.settimeout(5.0)
+            conn, _addr = sock.accept()
+            conn.settimeout(5.0)
+            conn.recv(65536)
+            conn.close()
+        finally:
+            sock.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    return f"http://127.0.0.1:{port}/v1/chat/completions", thread
+
+
+def test_queued_request_is_not_sent_once_close_has_started() -> None:
+    on_reply, on_failure, collected = collect_events()
+    server = FakeOpenclawServer(gate_open=True, auto_reply=None)
+    backend = _make_backend(on_reply, on_failure, server.url)
+    try:
+        server.expect("a1", "Pierwsze.")
+        backend.submit(_utt("a1", satellite="sat-a", text="Pierwsze."))
+        backend.submit(_utt("a2", satellite="sat-a", text="Drugie."))
+        server.wait_received(1)
+        # Interleaving from the review: close() has set _closed but not yet
+        # _abort when the head request finishes and a2 gets its turn.
+        with backend._lock:
+            backend._closed = True
+        server.emit_reply("a1", "Ok.")
+        time.sleep(0.3)
+        assert [u.text for u in server.received] == ["Pierwsze."]
+    finally:
+        backend.close()
+        server.close()
+
+
+def test_unexpected_acquire_error_does_not_block_the_device() -> None:
+    on_reply, on_failure, collected = collect_events()
+    server = FakeOpenclawServer(gate_open=True)
+    backend = _make_backend(on_reply, on_failure, server.url)
+    original = backend._acquire_device
+    calls = [0]
+
+    def flaky(utterance: Utterance, clock_deadline: float, wall_deadline: float) -> None:
+        calls[0] += 1
+        if calls[0] == 1:
+            raise RuntimeError("boom")
+        original(utterance, clock_deadline, wall_deadline)
+
+    backend._acquire_device = flaky  # type: ignore[method-assign]
+    try:
+        backend.submit(_utt("u1", satellite="pe-01"))
+        collected.wait_failures(1)
+        assert collected.failures == [("u1", "unreachable")]
+        backend.submit(_utt("u2", satellite="pe-01"))
+        server.wait_received(1)
+        collected.wait_replies(1)
+        assert collected.replies[0][0] == "u2"
+    finally:
+        backend.close()
+        server.close()
+
+
+def test_failed_worker_start_does_not_block_the_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    on_reply, on_failure, collected = collect_events()
+    server = FakeOpenclawServer(gate_open=True)
+    backend = _make_backend(on_reply, on_failure, server.url)
+    original_start = threading.Thread.start
+
+    def start(self: threading.Thread) -> None:
+        if self.name == "openclaw-u1":
+            raise RuntimeError("can't start new thread")
+        original_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    try:
+        with pytest.raises(BackendError):
+            backend.submit(_utt("u1", satellite="pe-01"))
+        with backend._lock:
+            assert backend._device_queues == {}
+            assert backend._in_transit == set()
+        backend.submit(_utt("u2", satellite="pe-01"))
+        server.wait_received(1)
+        collected.wait_replies(1)
+        assert collected.replies[0][0] == "u2"
+    finally:
+        backend.close()
+        server.close()
+
+
+def test_queued_timeout_rolls_back_but_sent_timeout_keeps_state() -> None:
+    on_reply, on_failure, collected = collect_events()
+    server = FakeOpenclawServer(gate_open=True, auto_reply=None)
+    clock = TestClock()
+    backend = _make_backend(on_reply, on_failure, server.url, clock=clock, wall_start=1797667200.0)
+    try:
+        server.expect("a1", "Pierwsze.")
+        server.expect("a3", "Trzecie.")
+        backend.submit(_utt("a1", satellite="pe-01", speaker="Maciej", text="Pierwsze."))
+        server.wait_received(1)
+        backend.submit(_utt("a2", satellite="pe-01", speaker="Anna", text="Drugie."))
+        # Both deadlines pass: a1 was sent (ambiguous, keep), a2 was still
+        # queued (never sent, nothing to keep).
+        clock.advance(OPENCLAW_TIMEOUT_S + 1)
+        collected.wait_failures(2, timeout_s=3.0)
+        assert sorted(collected.failures) == [("a1", "timeout"), ("a2", "timeout")]
+        assert len(server.received) == 1
+        server.emit_reply("a3", "Ok.")
+        backend.submit(_utt("a3", satellite="pe-01", speaker="Iza", text="Trzecie."))
+        server.wait_received(2)
+        collected.wait_replies(1)
+        assert _system_lines(server)[-1] == "Speaker changed: now Iza (previously Maciej)."
+        assert server.payloads[-1]["user"] == server.payloads[0]["user"]
+    finally:
+        backend.close()
+        server.close()
+
+
+def test_read_failure_after_send_keeps_session_state() -> None:
+    on_reply, on_failure, collected = collect_events()
+    server = FakeOpenclawServer(gate_open=True)
+    clock = TestClock()
+    backend = _make_backend(on_reply, on_failure, server.url, clock=clock, wall_start=1797667200.0)
+    try:
+        backend.submit(_utt("u1", satellite="pe-01", speaker="Iza"))
+        server.wait_received(1)
+        collected.wait_replies(1)
+        drop_url, drop_thread = _drop_after_request_url()
+        backend._base_url = drop_url
+        clock.advance(60)
+        backend.submit(_utt("u2", satellite="pe-01", speaker="Maciej"))
+        collected.wait_failures(1)
+        assert collected.failures == [("u2", "unreachable")]
+        drop_thread.join(timeout=1.0)
+        backend._base_url = server.url
+        clock.advance(60)
+        backend.submit(_utt("u3", satellite="pe-01", speaker="Iza"))
+        server.wait_received(2)
+        collected.wait_replies(2)
+        assert _system_lines(server)[-1] == "Speaker changed: now Iza (previously Maciej)."
+        assert server.payloads[-1]["user"] == server.payloads[0]["user"]
     finally:
         backend.close()
         server.close()

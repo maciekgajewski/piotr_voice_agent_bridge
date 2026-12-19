@@ -77,3 +77,40 @@ changes within a session. OpenClaw backend only.
   validation.
 - `make check` passes (ruff check, ruff format, pyright, pytest).
 - Independent read-only Codex review completed and P1/in-scope P2 fixed.
+
+## Addendum (2026-12-19): review follow-up
+
+Two should-fixes from the independent review of PR #9, plus one nit.
+
+1. **Roll back state for undelivered requests.** Session state (new key,
+   last known speaker, `last_request_at`) is now prepared in the worker,
+   right before the POST, and a snapshot of the previous state is kept.
+   The whole snapshot is restored when openclaw certainly never ran the
+   turn:
+   - nothing was written to the socket (connect refused, connect error,
+     deadline reached before sending), or
+   - openclaw answered 4xx (rejected before the agent ran).
+
+   Everything else is ambiguous and keeps the state: timeouts or read
+   errors after sending, 5xx, invalid or oversize 200 bodies. openclaw may
+   have stored that turn, so the next request may say "previously A".
+   `last_request_at` is restored with the rest. An undelivered request is
+   not activity openclaw saw, so it should not extend the idle window, and
+   a failed first request leaves no session behind.
+2. **Same-device ordering.** `submit()` appends the utterance id, under
+   the backend lock, to a FIFO queue for its satellite. A worker waits on a
+   condition variable until its id is at the head of that queue. Only then
+   does it prepare session state and send. It leaves the queue when its POST
+   ends, so a device's turns reach openclaw strictly in submit order. Other
+   devices have their own queues and are not blocked. Waiting counts toward
+   the 85 s deadline. A request that times out while waiting, or is still
+   waiting when `close()` runs, leaves the queue without preparing or
+   sending anything. A device's queue is deleted once it is empty, so the
+   queues are bounded by `pending_limit`. Session eviction is unchanged.
+   (The backend uses threads, not asyncio.)
+3. **Nit: same-second key reuse after a restart. Accepted, not changed.**
+   The counter lives only in memory. A reused key needs the bridge to
+   restart and the same device to start a new session in the same UTC
+   second as before the restart. systemd waits 5 s before a restart
+   (`RestartSec=5`), so this can't happen in practice, and adding a random
+   part would make the key format harder to read.
