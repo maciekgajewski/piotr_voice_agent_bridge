@@ -36,3 +36,4 @@
     Grok token, allowing compound identifiers like "Zapytaj grok_bot o pogodę"
     to match. Fixed by requiring whitespace or separator punctuation right
     after the Grok token, with negative regression cases added.
+- PR #12 CI green; rebased onto main (c817f9b, T-015) and re-verified make check.

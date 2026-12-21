@@ -684,6 +684,9 @@ filler_interval_s = {raw_value}
 """
     _write_dir(tmp_path, toml, "")
     with pytest.raises(ConfigError, match="filler_interval_s"):
+        load_config(tmp_path)
+
+
 def test_openclaw_with_optional_grok_webhook(tmp_path: Path) -> None:
     toml = """backend = "openclaw"
 
