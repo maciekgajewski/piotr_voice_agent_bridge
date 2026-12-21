@@ -77,6 +77,7 @@ class _FailureItem:
 @dataclass
 class _Pending:
     utterance: Utterance
+    fallback_deadline: float
     fallback_spoken: bool = False
     settled: bool = False
     stop_filler: asyncio.Event = field(default_factory=asyncio.Event)
@@ -416,7 +417,7 @@ class Bridge:
             await self._speak_fallback(utterance, FALLBACK_FAILURE)
             return
         self._remember_submit(normalized, now)
-        pending = _Pending(utterance=utterance)
+        pending = _Pending(utterance=utterance, fallback_deadline=now + FALLBACK_S)
         self._pending[utterance_id] = pending
         pending.task = asyncio.create_task(
             self._pending_watch(utterance_id), name=f"pending-{utterance_id}"
@@ -427,8 +428,8 @@ class Bridge:
         pending = self._pending.get(utterance_id)
         if pending is None:
             return
-        submitted_at = self._clock.now
-        fallback_deadline = submitted_at + FALLBACK_S
+        fallback_deadline = pending.fallback_deadline
+        submitted_at = fallback_deadline - FALLBACK_S
         filler_enabled = self._filler_interval_s > 0 and bool(self._filler_phrases)
         next_filler_at: float | None = (
             submitted_at + self._filler_interval_s if filler_enabled else None
@@ -466,7 +467,10 @@ class Bridge:
                     await self._play_filler(pending.utterance.satellite, phrase)
                     if self._closed or pending.settled:
                         return
-                    next_filler_at = self._clock.now + self._filler_interval_s
+                    elapsed_ticks = (
+                        int((self._clock.now - next_filler_at) // self._filler_interval_s) + 1
+                    )
+                    next_filler_at += elapsed_ticks * self._filler_interval_s
         except asyncio.CancelledError:
             return
 
@@ -530,7 +534,7 @@ class Bridge:
         if pending is None:
             logger.info("dropping late or unknown event for %s", item.utterance_id)
             return
-        if pending.fallback_spoken:
+        if pending.fallback_spoken or self._clock.now >= pending.fallback_deadline:
             logger.info("dropping late event for %s after fallback", item.utterance_id)
             return
         self._pending.pop(item.utterance_id, None)

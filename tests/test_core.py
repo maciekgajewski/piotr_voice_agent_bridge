@@ -937,3 +937,67 @@ def test_filler_skipped_when_satellite_busy() -> None:
             assert speaks[2]["data"]["text"] == "Gotowe."
 
     run(body())
+
+
+def test_late_reply_during_filler_after_fallback_deadline_is_dropped() -> None:
+    async def body() -> None:
+        async with running_bridge(
+            filler_interval_s=FALLBACK_S - 1.0,
+            auto_finish_playback=False,
+        ) as (_bridge, hub, backend, clock):
+            await hub.send_satellite(SAT_A, AREA_A)
+            await hub.send_transcript(
+                satellite=SAT_A, utterance_id="utt-late", text="spóźniona odpowiedź"
+            )
+            await hub.wait_command("release")
+            backend.server.wait_received(1)
+
+            # Filler starts 1 s before the 90 s fallback deadline.
+            clock.advance(FALLBACK_S - 1.0)
+            await hub.wait_n("speak", 1)
+            await asyncio.sleep(0.02)
+
+            # Clock passes 90 s while filler pb-1 is still playing; reply arrives late.
+            clock.advance(1.5)
+            backend.emit_reply("utt-late", "Za późno.")
+            await asyncio.sleep(0.05)
+            assert len(hub.commands_of("speak")) == 1
+
+            # Once filler finishes, the no-reply fallback speaks and the late reply is dropped.
+            await hub.send_playback_finished(SAT_A, "pb-1")
+            speaks = await hub.wait_n("speak", 2)
+            assert speaks[1]["data"]["text"] == FALLBACK_NO_REPLY
+            assert speaks[1]["data"]["listen_after"] is True
+
+    run(body())
+
+
+def test_filler_cadence_anchored_to_start_time() -> None:
+    async def body() -> None:
+        async with running_bridge(auto_finish_playback=False) as (_bridge, hub, backend, clock):
+            await hub.send_satellite(SAT_A, AREA_A)
+            await hub.send_transcript(
+                satellite=SAT_A, utterance_id="utt-cadence", text="wolne zapytanie"
+            )
+            await hub.wait_command("release")
+            backend.server.wait_received(1)
+
+            # Filler 1 starts at t=5 s and takes 2 s to play (finishes at t=7 s).
+            clock.advance(DEFAULT_FILLER_INTERVAL_S)
+            await hub.wait_n("speak", 1)
+            await asyncio.sleep(0.02)
+            clock.advance(2.0)
+            await hub.send_playback_finished(SAT_A, "pb-1")
+            await asyncio.sleep(0.02)
+
+            # Filler 2 must start at t=10 s (3 s later), not t=12 s.
+            clock.advance(DEFAULT_FILLER_INTERVAL_S - 2.0)
+            speaks = await hub.wait_n("speak", 2)
+            assert speaks[1]["data"]["text"] == DEFAULT_FILLER_PHRASES[1]
+            await hub.send_playback_finished(SAT_A, "pb-2")
+
+            backend.emit_reply("utt-cadence", "Gotowe.")
+            speaks = await hub.wait_n("speak", 3)
+            assert speaks[2]["data"]["text"] == "Gotowe."
+
+    run(body())

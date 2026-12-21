@@ -28,3 +28,15 @@
   (plus `auto_finish_playback` and real-hub `busy` tracking in `FakeHub`).
 - `make check` passed: ruff, format, pyright (0 errors), pytest (275 passed,
   4 skipped).
+- Opened PR #11 (`t015-busy-filler`).
+- Codex read-only review round 1 found:
+  - P1: `_on_handoff` could accept a late reply arriving past the 90 s
+    fallback deadline while `_pending_watch` was blocked inside `_play_filler`.
+    Fixed by storing `fallback_deadline` on `_Pending` and checking
+    `self._clock.now >= pending.fallback_deadline` in `_on_handoff`.
+  - P2: `next_filler_at` was computed from filler completion rather than
+    start, drifting the cadence by playback duration. Fixed by advancing
+    `next_filler_at` in O(1) multiples of `filler_interval_s` from the
+    previous tick (skipping missed ticks).
+- Added unit tests for both findings (`test_late_reply_during_filler_after_fallback_deadline_is_dropped`,
+  `test_filler_cadence_anchored_to_start_time`).
