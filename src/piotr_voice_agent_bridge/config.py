@@ -25,6 +25,7 @@ from urllib.parse import ParseResult, urlparse
 CONFIG_FILENAME = "config.toml"
 DEFAULT_HUB_URL = "ws://127.0.0.1:8750/ws"
 DEFAULT_DEDUPE_WINDOW_S = 3.0
+DEFAULT_FILLER_INTERVAL_S = 5.0
 BackendName = Literal["fake", "grok_webhook", "openclaw"]
 _SECRET_KEYS = frozenset(("GROK_WEBHOOK_KEY", "OPENCLAW_TOKEN"))
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
@@ -88,6 +89,7 @@ class HubSettings:
 @dataclass(frozen=True, slots=True)
 class BridgeSettings:
     dedupe_window_s: float = DEFAULT_DEDUPE_WINDOW_S
+    filler_interval_s: float = DEFAULT_FILLER_INTERVAL_S
 
 
 @dataclass(frozen=True, slots=True)
@@ -291,10 +293,27 @@ def _parse_bridge(section: object) -> BridgeSettings:
     raw = section.get("dedupe_window_s", DEFAULT_DEDUPE_WINDOW_S)
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         raise ConfigError("bridge.dedupe_window_s must be a positive number")
-    value = float(raw)
-    if not math.isfinite(value) or value <= 0:
+    try:
+        dedupe_window_s = float(raw)
+    except OverflowError:
+        raise ConfigError("bridge.dedupe_window_s must be a positive number") from None
+    if not math.isfinite(dedupe_window_s) or dedupe_window_s <= 0:
         raise ConfigError("bridge.dedupe_window_s must be a positive number")
-    return BridgeSettings(dedupe_window_s=value)
+
+    raw_filler = section.get("filler_interval_s", DEFAULT_FILLER_INTERVAL_S)
+    if isinstance(raw_filler, bool) or not isinstance(raw_filler, (int, float)):
+        raise ConfigError("bridge.filler_interval_s must be a non-negative number")
+    try:
+        filler_interval_s = float(raw_filler)
+    except OverflowError:
+        raise ConfigError("bridge.filler_interval_s must be a non-negative number") from None
+    if not math.isfinite(filler_interval_s) or filler_interval_s < 0:
+        raise ConfigError("bridge.filler_interval_s must be a non-negative number")
+
+    return BridgeSettings(
+        dedupe_window_s=dedupe_window_s,
+        filler_interval_s=filler_interval_s,
+    )
 
 
 def validate_hub_url(url: str) -> str:

@@ -14,13 +14,18 @@ import pytest
 from fake_hub import FakeHub
 
 from piotr_voice_agent_bridge.backend import BackendError, FakeBackend
-from piotr_voice_agent_bridge.config import DEFAULT_DEDUPE_WINDOW_S
+from piotr_voice_agent_bridge.config import (
+    DEFAULT_DEDUPE_WINDOW_S,
+    DEFAULT_FILLER_INTERVAL_S,
+)
 from piotr_voice_agent_bridge.core import (
     BUSY_RETRY_FOR_S,
     BUSY_RETRY_S,
+    DEFAULT_FILLER_PHRASES,
     FALLBACK_FAILURE,
     FALLBACK_NO_REPLY,
     FALLBACK_S,
+    FILLER_PLAYBACK_TIMEOUT_S,
     HISTORY_TTL_S,
     HISTORY_TURNS,
     RATE_WINDOW_S,
@@ -42,10 +47,12 @@ async def running_bridge(
     handoff_limit: int = 32,
     clock: TestClock | None = None,
     dedupe_window_s: float = DEFAULT_DEDUPE_WINDOW_S,
+    filler_interval_s: float = DEFAULT_FILLER_INTERVAL_S,
+    auto_finish_playback: bool = True,
     backend_factory: Callable[..., Any] | None = None,
 ) -> AsyncIterator[tuple[Bridge, FakeHub, Any, TestClock]]:
     clock = clock or TestClock()
-    hub = FakeHub()
+    hub = FakeHub(auto_finish_playback=auto_finish_playback)
     await hub.start()
     backend_holder: dict[str, Any] = {}
     callback_holder: dict[str, Any] = {}
@@ -66,6 +73,7 @@ async def running_bridge(
         clock=clock,
         handoff_limit=handoff_limit,
         dedupe_window_s=dedupe_window_s,
+        filler_interval_s=filler_interval_s,
     )
     bridge._callback_holder = callback_holder  # type: ignore[attr-defined]
     task = asyncio.create_task(bridge.run(), name="bridge-test")
@@ -698,5 +706,234 @@ def test_empty_text_is_released_not_submitted() -> None:
             await hub.wait_command("release")
             await asyncio.sleep(0.05)
             assert backend.server.received == []
+
+    run(body())
+
+
+def test_filler_plays_n_times_during_slow_request_and_stops_at_reply() -> None:
+    async def body() -> None:
+        async with running_bridge() as (_bridge, hub, backend, clock):
+            await hub.send_satellite(SAT_A, AREA_A)
+            await hub.send_transcript(
+                satellite=SAT_A, utterance_id="utt-slow", text="sprawdź coś długiego"
+            )
+            await hub.wait_command("release")
+            backend.server.wait_received(1)
+
+            for expected_count in (1, 2, 3):
+                clock.advance(DEFAULT_FILLER_INTERVAL_S)
+                await hub.wait_n("speak", expected_count)
+                await asyncio.sleep(0.02)
+
+            backend.emit_reply("utt-slow", "Gotowe.")
+            speaks = await hub.wait_n("speak", 4)
+            filler_speaks = speaks[:3]
+            reply_speak = speaks[3]
+
+            assert [s["data"]["text"] for s in filler_speaks] == list(DEFAULT_FILLER_PHRASES)
+            assert all(s["data"]["listen_after"] is False for s in filler_speaks)
+            assert reply_speak["data"]["text"] == "Gotowe."
+            assert reply_speak["data"]["listen_after"] is True
+
+            # Timer must stay stopped after reply.
+            for _ in range(4):
+                clock.advance(DEFAULT_FILLER_INTERVAL_S)
+                await asyncio.sleep(0.02)
+            assert len(hub.commands_of("speak")) == 4
+
+    run(body())
+
+
+def test_reply_waits_for_in_flight_filler_before_speaking() -> None:
+    async def body() -> None:
+        async with running_bridge(auto_finish_playback=False) as (_bridge, hub, backend, clock):
+            await hub.send_satellite(SAT_A, AREA_A)
+            await hub.send_transcript(
+                satellite=SAT_A, utterance_id="utt-race", text="długie zapytanie"
+            )
+            await hub.wait_command("release")
+            backend.server.wait_received(1)
+
+            # Trigger filler 1; playback_finished is held back by FakeHub.
+            clock.advance(DEFAULT_FILLER_INTERVAL_S)
+            speaks = await hub.wait_n("speak", 1)
+            assert speaks[0]["data"]["text"] == DEFAULT_FILLER_PHRASES[0]
+            assert speaks[0]["data"]["listen_after"] is False
+            await asyncio.sleep(0.02)
+
+            # Reply arrives while filler pb-1 is still playing.
+            backend.emit_reply("utt-race", "Odpowiedź po fillerze.")
+            await asyncio.sleep(0.05)
+            # Reply must NOT be sent while filler is in flight.
+            assert len(hub.commands_of("speak")) == 1
+            assert hub.busy_rejections == []
+
+            # Hub signals filler finished -> reply speaks immediately with zero busy rejections.
+            await hub.send_playback_finished(SAT_A, "pb-1")
+            speaks = await hub.wait_n("speak", 2)
+            assert speaks[1]["data"]["text"] == "Odpowiedź po fillerze."
+            assert speaks[1]["data"]["listen_after"] is True
+            assert hub.busy_rejections == []
+
+    run(body())
+
+
+def test_no_filler_on_fast_reply() -> None:
+    async def body() -> None:
+        async with running_bridge() as (_bridge, hub, backend, clock):
+            await hub.send_satellite(SAT_A, AREA_A)
+            await hub.send_transcript(
+                satellite=SAT_A, utterance_id="utt-fast", text="która godzina"
+            )
+            await hub.wait_command("release")
+            backend.server.wait_received(1)
+
+            clock.advance(DEFAULT_FILLER_INTERVAL_S - 1.0)
+            await asyncio.sleep(0.02)
+            backend.emit_reply("utt-fast", "Jest dwunasta.")
+            speak = await hub.wait_command("speak")
+            assert speak["data"]["text"] == "Jest dwunasta."
+            assert speak["data"]["listen_after"] is True
+
+            for _ in range(3):
+                clock.advance(DEFAULT_FILLER_INTERVAL_S)
+                await asyncio.sleep(0.02)
+            assert len(hub.commands_of("speak")) == 1
+
+    run(body())
+
+
+def test_filler_timer_cancelled_on_backend_failure_after_in_flight_filler() -> None:
+    async def body() -> None:
+        async with running_bridge(auto_finish_playback=False) as (_bridge, hub, backend, clock):
+            await hub.send_satellite(SAT_A, AREA_A)
+            await hub.send_transcript(
+                satellite=SAT_A, utterance_id="utt-err", text="nieudane zapytanie"
+            )
+            await hub.wait_command("release")
+            backend.server.wait_received(1)
+
+            clock.advance(DEFAULT_FILLER_INTERVAL_S)
+            await hub.wait_n("speak", 1)
+            await asyncio.sleep(0.02)
+
+            backend.emit_failure("utt-err", "timeout")
+            await asyncio.sleep(0.05)
+            # Failure fallback waits for in-flight filler to finish.
+            assert len(hub.commands_of("speak")) == 1
+
+            await hub.send_playback_finished(SAT_A, "pb-1")
+            speaks = await hub.wait_n("speak", 2)
+            assert speaks[1]["data"]["text"] == FALLBACK_FAILURE
+            assert speaks[1]["data"]["listen_after"] is True
+            assert hub.busy_rejections == []
+
+            for _ in range(3):
+                clock.advance(DEFAULT_FILLER_INTERVAL_S)
+                await asyncio.sleep(0.02)
+            assert len(hub.commands_of("speak")) == 2
+
+    run(body())
+
+
+def test_filler_timer_cancelled_on_fast_backend_failure() -> None:
+    async def body() -> None:
+        async with running_bridge() as (_bridge, hub, backend, clock):
+            await hub.send_satellite(SAT_A, AREA_A)
+            await hub.send_transcript(
+                satellite=SAT_A, utterance_id="utt-fast-err", text="szybki błąd"
+            )
+            await hub.wait_command("release")
+            backend.server.wait_received(1)
+
+            clock.advance(1.0)
+            backend.emit_failure("utt-fast-err", "unreachable")
+            speak = await hub.wait_command("speak")
+            assert speak["data"]["text"] == FALLBACK_FAILURE
+
+            for _ in range(3):
+                clock.advance(DEFAULT_FILLER_INTERVAL_S)
+                await asyncio.sleep(0.02)
+            assert len(hub.commands_of("speak")) == 1
+
+    run(body())
+
+
+def test_filler_disabled_when_interval_zero() -> None:
+    async def body() -> None:
+        async with running_bridge(filler_interval_s=0.0) as (_bridge, hub, backend, clock):
+            await hub.send_satellite(SAT_A, AREA_A)
+            await hub.send_transcript(
+                satellite=SAT_A, utterance_id="utt-nofiller", text="bez fillera"
+            )
+            await hub.wait_command("release")
+            backend.server.wait_received(1)
+
+            for _ in range(3):
+                clock.advance(DEFAULT_FILLER_INTERVAL_S)
+                await asyncio.sleep(0.02)
+            assert hub.commands_of("speak") == []
+
+            backend.emit_reply("utt-nofiller", "Odpowiedź.")
+            speak = await hub.wait_command("speak")
+            assert speak["data"]["text"] == "Odpowiedź."
+
+    run(body())
+
+
+def test_filler_playback_timeout_unblocks_reply() -> None:
+    async def body() -> None:
+        async with running_bridge(auto_finish_playback=False) as (_bridge, hub, backend, clock):
+            await hub.send_satellite(SAT_A, AREA_A)
+            await hub.send_transcript(
+                satellite=SAT_A, utterance_id="utt-stuck-pb", text="zawieszone audio"
+            )
+            await hub.wait_command("release")
+            backend.server.wait_received(1)
+
+            clock.advance(DEFAULT_FILLER_INTERVAL_S)
+            await hub.wait_n("speak", 1)
+            await asyncio.sleep(0.02)
+
+            backend.emit_reply("utt-stuck-pb", "Po limicie.")
+            await asyncio.sleep(0.05)
+            assert len(hub.commands_of("speak")) == 1
+
+            # playback_finished never arrives -> bounded timeout unblocks reply attempt.
+            clock.advance(FILLER_PLAYBACK_TIMEOUT_S + 0.1)
+            speaks = await hub.wait_n("speak", 2)
+            assert speaks[1]["data"]["text"] == "Po limicie."
+
+    run(body())
+
+
+def test_filler_skipped_when_satellite_busy() -> None:
+    async def body() -> None:
+        async with running_bridge() as (_bridge, hub, backend, clock):
+            hub.set_speak_mode("busy_then_ack", busy_times=1)
+            await hub.send_satellite(SAT_A, AREA_A)
+            await hub.send_transcript(
+                satellite=SAT_A, utterance_id="utt-busy-filler", text="zajęty głośnik"
+            )
+            await hub.wait_command("release")
+            backend.server.wait_received(1)
+
+            # First filler gets busy -> skipped without 20s retry.
+            clock.advance(DEFAULT_FILLER_INTERVAL_S)
+            await hub.wait_n("speak", 1)
+            await asyncio.sleep(0.02)
+            clock.advance(BUSY_RETRY_S)
+            await asyncio.sleep(0.05)
+            assert len(hub.commands_of("speak")) == 1
+
+            # Next interval triggers filler 2, which succeeds.
+            clock.advance(DEFAULT_FILLER_INTERVAL_S - BUSY_RETRY_S)
+            speaks = await hub.wait_n("speak", 2)
+            assert speaks[1]["data"]["text"] == DEFAULT_FILLER_PHRASES[1]
+            assert speaks[1]["data"]["listen_after"] is False
+
+            backend.emit_reply("utt-busy-filler", "Gotowe.")
+            speaks = await hub.wait_n("speak", 3)
+            assert speaks[2]["data"]["text"] == "Gotowe."
 
     run(body())

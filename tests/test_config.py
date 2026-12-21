@@ -6,6 +6,7 @@ import pytest
 
 from piotr_voice_agent_bridge.config import (
     DEFAULT_DEDUPE_WINDOW_S,
+    DEFAULT_FILLER_INTERVAL_S,
     ConfigError,
     Secret,
     load_config,
@@ -644,3 +645,43 @@ session_idle_seconds = {literal}
     with pytest.raises(ConfigError, match="openclaw.session_idle_seconds") as exc:
         load_config(tmp_path)
     assert forbidden_echo not in str(exc.value)
+
+
+def test_filler_interval_defaults(tmp_path: Path) -> None:
+    _write_dir(tmp_path, 'backend = "fake"\n', "")
+    config = load_config(tmp_path)
+    assert config.bridge.filler_interval_s == DEFAULT_FILLER_INTERVAL_S
+
+
+def test_filler_interval_custom_value(tmp_path: Path) -> None:
+    toml = """backend = "fake"
+
+[bridge]
+filler_interval_s = 7.5
+"""
+    _write_dir(tmp_path, toml, "")
+    config = load_config(tmp_path)
+    assert config.bridge.filler_interval_s == 7.5
+
+
+def test_filler_interval_zero_disables(tmp_path: Path) -> None:
+    toml = """backend = "fake"
+
+[bridge]
+filler_interval_s = 0
+"""
+    _write_dir(tmp_path, toml, "")
+    config = load_config(tmp_path)
+    assert config.bridge.filler_interval_s == 0.0
+
+
+@pytest.mark.parametrize("raw_value", ["-1", "-0.1", "nan", "inf", "true", '"5"'])
+def test_filler_interval_rejects_invalid(tmp_path: Path, raw_value: str) -> None:
+    toml = f"""backend = "fake"
+
+[bridge]
+filler_interval_s = {raw_value}
+"""
+    _write_dir(tmp_path, toml, "")
+    with pytest.raises(ConfigError, match="filler_interval_s"):
+        load_config(tmp_path)
