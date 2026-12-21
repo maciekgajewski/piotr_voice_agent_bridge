@@ -685,3 +685,49 @@ filler_interval_s = {raw_value}
     _write_dir(tmp_path, toml, "")
     with pytest.raises(ConfigError, match="filler_interval_s"):
         load_config(tmp_path)
+
+
+def test_openclaw_with_optional_grok_webhook(tmp_path: Path) -> None:
+    toml = """backend = "openclaw"
+
+[grok_webhook]
+webhook_url = "https://example.invalid/webhook"
+"""
+    _write_dir(
+        tmp_path,
+        toml,
+        "OPENCLAW_TOKEN=openclaw-secret\nGROK_WEBHOOK_KEY=grok-secret\n",
+    )
+    config = load_config(tmp_path)
+    assert config.backend == "openclaw"
+    assert config.openclaw is not None
+    assert config.openclaw.api_key.get_secret_value() == "openclaw-secret"
+    assert config.grok_webhook is not None
+    assert config.grok_webhook.webhook_url == "https://example.invalid/webhook"
+    assert config.grok_webhook.api_key.get_secret_value() == "grok-secret"
+
+
+def test_openclaw_with_grok_webhook_missing_secret_raises(tmp_path: Path) -> None:
+    toml = """backend = "openclaw"
+
+[grok_webhook]
+webhook_url = "https://example.invalid/webhook"
+"""
+    _write_dir(tmp_path, toml, "OPENCLAW_TOKEN=openclaw-secret\n")
+    with pytest.raises(ConfigError, match="missing secret GROK_WEBHOOK_KEY"):
+        load_config(tmp_path)
+
+
+def test_openclaw_with_invalid_grok_webhook_raises(tmp_path: Path) -> None:
+    toml = """backend = "openclaw"
+
+[grok_webhook]
+webhook_url = "http://example.invalid/webhook"
+"""
+    _write_dir(
+        tmp_path,
+        toml,
+        "OPENCLAW_TOKEN=openclaw-secret\nGROK_WEBHOOK_KEY=grok-secret\n",
+    )
+    with pytest.raises(ConfigError, match="must be https"):
+        load_config(tmp_path)

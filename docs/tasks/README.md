@@ -15,6 +15,7 @@ Priority is the table order. Status is `planned`, `in progress`, `blocked` or
 | [T-008](T-008-deploy/) | Production deploy with backend grok_webhook (systemd --user; see docs/deploy.md) | in progress |
 | T-009 | Hardware acceptance, run once per backend (needs Maciej's go) | planned |
 | T-010 | Docs (needs Maciej's go) | planned |
+| [T-014](T-014-grok-routing/) | Explicit prefix routing to Grok webhook alongside OpenClaw | done |
 
 M-1 (Maciej: Ryszard bot, webhook routine, Auto-review rule), M-1b
 (Piotr Sysadmin: dedicated reply account and forced-command

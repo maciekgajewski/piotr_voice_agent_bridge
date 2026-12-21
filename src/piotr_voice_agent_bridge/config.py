@@ -161,6 +161,8 @@ def load_config(directory: Path) -> AppConfig:
         grok = _parse_grok(raw.get("grok_webhook"), secrets)
     elif backend == "openclaw":
         openclaw = _parse_openclaw(raw.get("openclaw"), secrets)
+        if raw.get("grok_webhook") is not None:
+            grok = _parse_grok(raw.get("grok_webhook"), secrets)
 
     hub = _parse_hub(raw.get("hub"))
     bridge = _parse_bridge(raw.get("bridge"))
