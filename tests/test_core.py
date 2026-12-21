@@ -1001,3 +1001,78 @@ def test_filler_cadence_anchored_to_start_time() -> None:
             assert speaks[2]["data"]["text"] == "Gotowe."
 
     run(body())
+
+
+def test_hub_disconnect_before_filler_ack_preserves_fallback() -> None:
+    async def body() -> None:
+        async with running_bridge() as (_bridge, hub, backend, clock):
+            hub.set_speak_mode("silent")
+            await hub.send_satellite(SAT_A, AREA_A)
+            await hub.send_transcript(
+                satellite=SAT_A, utterance_id="utt-disc", text="pytanie przed rozłączeniem"
+            )
+            await hub.wait_command("release")
+            backend.server.wait_received(1)
+
+            # Filler is sent; hub stays silent on ack and drops the connection.
+            clock.advance(DEFAULT_FILLER_INTERVAL_S)
+            await hub.wait_n("speak", 1)
+            await asyncio.sleep(0.02)
+            await hub.drop_client()
+            await asyncio.sleep(0.05)
+
+            # Reconnect and restore normal acks; silence fallback must still fire at 90 s.
+            hub.set_speak_mode("ack")
+            clock.advance(RECONNECT_INITIAL_S)
+            await hub.wait_connected()
+            await hub.send_satellite(SAT_A, AREA_A)
+
+            clock.advance(FALLBACK_S)
+            speaks = await hub.wait_n("speak", 2)
+            assert speaks[-1]["data"]["text"] == FALLBACK_NO_REPLY
+            assert speaks[-1]["data"]["listen_after"] is True
+
+    run(body())
+
+
+def test_two_pending_requests_same_satellite_reply_waits_for_other_filler() -> None:
+    async def body() -> None:
+        async with running_bridge(auto_finish_playback=False) as (_bridge, hub, backend, clock):
+            await hub.send_satellite(SAT_A, AREA_A)
+            await hub.send_transcript(
+                satellite=SAT_A, utterance_id="utt-1", text="pierwsze pytanie"
+            )
+            await hub.wait_command("release")
+            backend.server.wait_received(1)
+
+            clock.advance(DEFAULT_FILLER_INTERVAL_S - 1.0)
+            await hub.send_transcript(satellite=SAT_A, utterance_id="utt-2", text="drugie pytanie")
+            await hub.wait_n("release", 2)
+            backend.server.wait_received(2)
+
+            # At t=5 s, utt-1 starts filler pb-1 on SAT_A.
+            clock.advance(1.0)
+            speaks = await hub.wait_n("speak", 1)
+            assert speaks[0]["data"]["listen_after"] is False
+            await asyncio.sleep(0.02)
+
+            # utt-2 replies while utt-1's filler is still in flight on SAT_A.
+            backend.emit_reply("utt-2", "Odpowiedź dwa.")
+            await asyncio.sleep(0.05)
+            assert len(hub.commands_of("speak")) == 1
+            assert hub.busy_rejections == []
+
+            # Once utt-1's filler finishes, utt-2's reply speaks with zero busy rejections.
+            await hub.send_playback_finished(SAT_A, "pb-1")
+            speaks = await hub.wait_n("speak", 2)
+            assert speaks[1]["data"]["text"] == "Odpowiedź dwa."
+            assert speaks[1]["data"]["listen_after"] is True
+            assert hub.busy_rejections == []
+
+            await hub.send_playback_finished(SAT_A, "pb-2", listening_for_follow_up=True)
+            backend.emit_reply("utt-1", "Odpowiedź jeden.")
+            speaks = await hub.wait_n("speak", 3)
+            assert speaks[2]["data"]["text"] == "Odpowiedź jeden."
+            assert hub.busy_rejections == []
+
+    run(body())

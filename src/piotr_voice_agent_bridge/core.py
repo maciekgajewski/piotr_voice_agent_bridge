@@ -206,6 +206,8 @@ class Bridge:
         self._pending: dict[str, _Pending] = {}
         self._playback_waiters: dict[str, asyncio.Event] = {}
         self._finished_playbacks: deque[str] = deque(maxlen=_FINISHED_PLAYBACK_HISTORY)
+        self._satellite_locks: dict[str, asyncio.Lock] = {}
+        self._satellite_reply_waiters: dict[str, int] = {}
 
     @property
     def loop_thread_id(self) -> int | None:
@@ -474,37 +476,58 @@ class Bridge:
         except asyncio.CancelledError:
             return
 
+    def _satellite_lock(self, satellite: str) -> asyncio.Lock:
+        lock = self._satellite_locks.get(satellite)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._satellite_locks[satellite] = lock
+        return lock
+
     async def _play_filler(self, satellite: str, text: str) -> None:
         """Send one non-listening filler and wait for its playback to finish."""
-        client = self._client
-        if client is None or self._closed:
+        if self._closed or self._satellite_reply_waiters.get(satellite, 0) > 0:
             return
-        try:
-            command_id = await client.send_command(
-                "speak",
-                satellite,
-                {"text": text, "listen_after": False},
-                expect_reply=True,
-            )
-        except _HUB_TRANSPORT_ERRORS:
-            logger.debug("filler speak to %s failed to send", satellite, exc_info=True)
+        lock = self._satellite_lock(satellite)
+        if lock.locked():
             return
-        try:
-            reply = await client.wait_reply(command_id, timeout_s=COMMAND_REPLY_TIMEOUT_S)
-        except _HUB_TRANSPORT_ERRORS:
-            logger.debug("filler speak to %s ack not received", satellite, exc_info=True)
-            return
-        if reply.get("type") != "ack":
+        async with lock:
+            if self._closed or self._satellite_reply_waiters.get(satellite, 0) > 0:
+                return
+            client = self._client
+            if client is None:
+                return
+            try:
+                command_id = await client.send_command(
+                    "speak",
+                    satellite,
+                    {"text": text, "listen_after": False},
+                    expect_reply=True,
+                )
+            except _HUB_TRANSPORT_ERRORS:
+                logger.debug("filler speak to %s failed to send", satellite, exc_info=True)
+                return
+            try:
+                reply = await client.wait_reply(command_id, timeout_s=COMMAND_REPLY_TIMEOUT_S)
+            except asyncio.CancelledError:
+                task = asyncio.current_task()
+                if self._closed or (task is not None and task.cancelling() > 0):
+                    raise
+                logger.debug("filler speak to %s ack cancelled on hub disconnect", satellite)
+                return
+            except _HUB_TRANSPORT_ERRORS:
+                logger.debug("filler speak to %s ack not received", satellite, exc_info=True)
+                return
+            if reply.get("type") != "ack":
+                data = reply.get("data")
+                code = data.get("code") if isinstance(data, dict) else None
+                logger.debug("filler speak to %s skipped (%s)", satellite, code)
+                return
             data = reply.get("data")
-            code = data.get("code") if isinstance(data, dict) else None
-            logger.debug("filler speak to %s skipped (%s)", satellite, code)
-            return
-        data = reply.get("data")
-        playback_id = data.get("playback_id") if isinstance(data, dict) else None
-        if not isinstance(playback_id, str) or not playback_id:
-            return
-        logger.debug("Satellite[%s] filler playback started (%s)", satellite, playback_id)
-        await self._wait_playback_finished(playback_id)
+            playback_id = data.get("playback_id") if isinstance(data, dict) else None
+            if not isinstance(playback_id, str) or not playback_id:
+                return
+            logger.debug("Satellite[%s] filler playback started (%s)", satellite, playback_id)
+            await self._wait_playback_finished(playback_id)
 
     async def _wait_playback_finished(self, playback_id: str) -> None:
         if self._closed:
@@ -573,6 +596,20 @@ class Bridge:
 
     async def _speak(self, satellite: str, text: str) -> bool:
         """Send speak with listen_after, retrying busy for up to 20 s. Return True if acked."""
+        self._satellite_reply_waiters[satellite] = (
+            self._satellite_reply_waiters.get(satellite, 0) + 1
+        )
+        try:
+            async with self._satellite_lock(satellite):
+                return await self._speak_locked(satellite, text)
+        finally:
+            remaining = self._satellite_reply_waiters.get(satellite, 1) - 1
+            if remaining <= 0:
+                self._satellite_reply_waiters.pop(satellite, None)
+            else:
+                self._satellite_reply_waiters[satellite] = remaining
+
+    async def _speak_locked(self, satellite: str, text: str) -> bool:
         deadline = self._clock.now + BUSY_RETRY_FOR_S
         first = True
         while not self._closed:

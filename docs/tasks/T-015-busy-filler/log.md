@@ -40,3 +40,16 @@
     previous tick (skipping missed ticks).
 - Added unit tests for both findings (`test_late_reply_during_filler_after_fallback_deadline_is_dropped`,
   `test_filler_cadence_anchored_to_start_time`).
+- Codex read-only review round 2 found:
+  - P1: hub disconnect before filler ACK caused `HubClient.close()` to cancel
+    the `wait_reply` future, raising `CancelledError` and killing
+    `_pending_watch` (losing the 90 s fallback). Fixed by catching
+    `CancelledError` around `wait_reply` and re-raising only when
+    `self._closed` or `current_task().cancelling() > 0`.
+  - P2: two concurrent pending requests on the same satellite could let one
+    request's filler collide with the other's reply. Fixed with a per-satellite
+    `asyncio.Lock` and reply-priority waiter counter so replies/fallbacks wait
+    for any in-flight filler on that satellite and suppress new fillers until
+    spoken.
+- Added unit tests for both (`test_hub_disconnect_before_filler_ack_preserves_fallback`,
+  `test_two_pending_requests_same_satellite_reply_waits_for_other_filler`).
