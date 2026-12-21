@@ -45,6 +45,7 @@ def main(argv: list[str] | None = None) -> None:
                 config, on_reply, on_failure
             ),
             dedupe_window_s=config.bridge.dedupe_window_s,
+            filler_interval_s=config.bridge.filler_interval_s,
         )
         task = asyncio.create_task(bridge.run(), name="bridge")
         loop = asyncio.get_running_loop()

@@ -70,16 +70,23 @@ What the core does:
    pairs, 12 messages), in memory only. They expire 5 minutes after the last
    turn and are passed in each utterance, so every backend can run fresh and
    still get the context.
-5. **On a reply,** sends `speak` with `listen_after: true`. If the hub says
+5. **Busy filler:** while a backend request is pending, plays a short
+   Polish filler (e.g. "Chwileczkę.", "Już się robi.", "Momencik.") with
+   `listen_after: false` every `bridge.filler_interval_s` seconds (default
+   5 s; `0` disables). Each filler waits for the hub's `playback_finished`
+   event (bounded timeout) so a reply or fallback never overlaps an
+   in-flight filler.
+6. **On a reply,** stops the filler timer, waits for any in-flight filler
+   to finish, and sends `speak` with `listen_after: true`. If the hub says
    `busy`, it retries every 1 s for up to 20 s, then drops the reply and logs
    it.
-6. **Fallback, spoken in Polish:**
+7. **Fallback, spoken in Polish:**
    - backend refuses, is unreachable, or times out (`on_failure`):
      "Nie mogę teraz połączyć się z asystentem."
    - no reply and no failure within **90 s:**
      "Przepraszam, nie dostałem odpowiedzi."
    - a reply that arrives after the fallback is logged and dropped.
-7. **Guards:** at most 30 submits an hour, a timeout on every wait, bounded
+8. **Guards:** at most 30 submits an hour, a timeout on every wait, bounded
    queues, logs to stdout, and no state on disk besides config. Secrets live in
    a 0600 env file and are never logged.
 
@@ -228,7 +235,10 @@ provider charges. Latency: an estimate of 5–20 s end to end.
 3. A new dedicated "Ryszard" bot with no connectors.
 4. Answer every wake-phrase request. Unknown speakers are treated as guests,
    with nothing personal shared.
-5. Silence after the accepted cue, not "Chwileczkę".
+5. ~~Silence after the accepted cue, not "Chwileczkę".~~ Updated 21 Dec
+   2026: play periodic Polish busy fillers every ~5 s while any backend
+   request is pending (`bridge.filler_interval_s`, default 5 s; `0`
+   disables), with `listen_after: false` and no overlap with the reply.
 6. A 90 s fallback timeout.
 7. A public repo under the MIT licence.
 8. Accept the shell weak spot with the forced-command key and the Auto-review

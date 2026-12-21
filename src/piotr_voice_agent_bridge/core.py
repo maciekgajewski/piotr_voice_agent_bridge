@@ -17,7 +17,11 @@ from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from piotr_voice_agent_bridge.backend import Backend, BackendError, FailureKind
 from piotr_voice_agent_bridge.clock import Clock, SystemClock
-from piotr_voice_agent_bridge.config import DEFAULT_DEDUPE_WINDOW_S, DEFAULT_HUB_URL
+from piotr_voice_agent_bridge.config import (
+    DEFAULT_DEDUPE_WINDOW_S,
+    DEFAULT_FILLER_INTERVAL_S,
+    DEFAULT_HUB_URL,
+)
 from piotr_voice_agent_bridge.hub_client import COMMAND_REPLY_TIMEOUT_S, HubClient
 from piotr_voice_agent_bridge.utterance import HistoryTurn, Utterance
 
@@ -36,6 +40,13 @@ RECONNECT_MAX_S = 30.0
 RECONNECT_STABLE_S = 5.0
 FALLBACK_NO_REPLY = "Przepraszam, nie dostałem odpowiedzi."
 FALLBACK_FAILURE = "Nie mogę teraz połączyć się z asystentem."
+DEFAULT_FILLER_PHRASES: tuple[str, ...] = (
+    "Chwileczkę.",
+    "Już się robi.",
+    "Momencik.",
+)
+FILLER_PLAYBACK_TIMEOUT_S = 10.0
+_FINISHED_PLAYBACK_HISTORY = 64
 
 _HUB_TRANSPORT_ERRORS = (
     TimeoutError,
@@ -66,7 +77,10 @@ class _FailureItem:
 @dataclass
 class _Pending:
     utterance: Utterance
+    fallback_deadline: float
     fallback_spoken: bool = False
+    settled: bool = False
+    stop_filler: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[None] | None = None
 
 
@@ -167,12 +181,16 @@ class Bridge:
         clock: Clock | None = None,
         handoff_limit: int = HANDOFF_LIMIT,
         dedupe_window_s: float = DEFAULT_DEDUPE_WINDOW_S,
+        filler_interval_s: float = DEFAULT_FILLER_INTERVAL_S,
+        filler_phrases: tuple[str, ...] = DEFAULT_FILLER_PHRASES,
     ) -> None:
         self._hub_url = hub_url
         self._backend_factory = backend_factory
         self._clock: Clock = clock or SystemClock()
         self._handoff_limit = handoff_limit
         self._dedupe_window_s = dedupe_window_s
+        self._filler_interval_s = filler_interval_s
+        self._filler_phrases = filler_phrases
         self._connected_at: float | None = None
         self._stop: asyncio.Event | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -186,6 +204,10 @@ class Bridge:
         self._recent_submits: deque[tuple[str, float]] = deque()
         self._rate_times: deque[float] = deque()
         self._pending: dict[str, _Pending] = {}
+        self._playback_waiters: dict[str, asyncio.Event] = {}
+        self._finished_playbacks: deque[str] = deque(maxlen=_FINISHED_PLAYBACK_HISTORY)
+        self._satellite_locks: dict[str, asyncio.Lock] = {}
+        self._satellite_reply_waiters: dict[str, int] = {}
 
     @property
     def loop_thread_id(self) -> int | None:
@@ -247,21 +269,42 @@ class Bridge:
             await client.close()
 
     async def _sleep_or_stop(self, seconds: float) -> None:
-        if self._closed or seconds <= 0:
-            return
         stop = self._stop
-        if stop is None:
+        events = (stop,) if stop is not None else ()
+        await self._wait_clock_or_events(seconds, events)
+
+    async def _wait_clock_or_events(
+        self, seconds: float, events: tuple[asyncio.Event, ...]
+    ) -> bool:
+        """Sleep up to seconds on the bridge clock or until any event fires.
+
+        Return True if the clock sleep completed without an event firing or close.
+        """
+        if self._closed or any(ev.is_set() for ev in events):
+            return False
+        if seconds <= 0:
+            return True
+        if not events:
             await self._clock.sleep(seconds)
-            return
+            return not self._closed
         sleep_task = asyncio.create_task(self._clock.sleep(seconds))
-        stop_task = asyncio.create_task(stop.wait())
-        _done, pending = await asyncio.wait(
-            {sleep_task, stop_task}, return_when=asyncio.FIRST_COMPLETED
-        )
+        event_tasks = [asyncio.create_task(ev.wait()) for ev in events]
+        all_tasks: set[asyncio.Task[Any]] = {sleep_task, *event_tasks}
+        try:
+            done, pending = await asyncio.wait(all_tasks, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            for task in all_tasks:
+                task.cancel()
+            for task in all_tasks:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            raise
         for task in pending:
             task.cancel()
+        for task in pending:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+        return sleep_task in done and not self._closed and not any(ev.is_set() for ev in events)
 
     def _on_reply(self, utterance_id: str, text: str) -> None:
         if self._handoff is None:
@@ -293,6 +336,10 @@ class Bridge:
         finally:
             if self._client is client:
                 self._client = None
+            for waiter in list(self._playback_waiters.values()):
+                waiter.set()
+            self._playback_waiters.clear()
+            self._finished_playbacks.clear()
             await client.close()
 
     async def _handle_event(self, event: dict[str, Any]) -> None:
@@ -303,6 +350,15 @@ class Bridge:
             area = data.get("area")
             if isinstance(area, str) and area:
                 self._areas[satellite] = area
+            return
+        if typ == "playback_finished" and isinstance(data, dict):
+            playback_id = data.get("playback_id")
+            if isinstance(playback_id, str) and playback_id:
+                waiter = self._playback_waiters.pop(playback_id, None)
+                if waiter is not None:
+                    waiter.set()
+                else:
+                    self._finished_playbacks.append(playback_id)
             return
         if typ != "transcript_final":
             return
@@ -363,25 +419,136 @@ class Bridge:
             await self._speak_fallback(utterance, FALLBACK_FAILURE)
             return
         self._remember_submit(normalized, now)
-        pending = _Pending(utterance=utterance)
-        pending.task = asyncio.create_task(
-            self._silence_watch(utterance_id), name=f"fallback-{utterance_id}"
-        )
+        pending = _Pending(utterance=utterance, fallback_deadline=now + FALLBACK_S)
         self._pending[utterance_id] = pending
+        pending.task = asyncio.create_task(
+            self._pending_watch(utterance_id), name=f"pending-{utterance_id}"
+        )
         logger.info("Satellite[%s] submitted %s", satellite, utterance_id)
 
-    async def _silence_watch(self, utterance_id: str) -> None:
+    async def _pending_watch(self, utterance_id: str) -> None:
+        pending = self._pending.get(utterance_id)
+        if pending is None:
+            return
+        fallback_deadline = pending.fallback_deadline
+        submitted_at = fallback_deadline - FALLBACK_S
+        filler_enabled = self._filler_interval_s > 0 and bool(self._filler_phrases)
+        next_filler_at: float | None = (
+            submitted_at + self._filler_interval_s if filler_enabled else None
+        )
+        phrase_index = 0
+        stop_events = (
+            (pending.stop_filler, self._stop) if self._stop is not None else (pending.stop_filler,)
+        )
         try:
-            await self._clock.sleep(FALLBACK_S)
+            while not self._closed and not pending.settled:
+                now = self._clock.now
+                if now >= fallback_deadline:
+                    pending.fallback_spoken = True
+                    pending.settled = True
+                    logger.info(
+                        "no reply for %s within %.0fs; speaking fallback",
+                        utterance_id,
+                        FALLBACK_S,
+                    )
+                    await self._speak_fallback(pending.utterance, FALLBACK_NO_REPLY)
+                    self._pending.pop(utterance_id, None)
+                    return
+                if next_filler_at is not None and next_filler_at < fallback_deadline:
+                    wait_s = max(0.0, next_filler_at - now)
+                else:
+                    wait_s = max(0.0, fallback_deadline - now)
+                await self._wait_clock_or_events(wait_s, stop_events)
+                if self._closed or pending.settled:
+                    return
+                if self._clock.now >= fallback_deadline:
+                    continue
+                if next_filler_at is not None and self._clock.now >= next_filler_at:
+                    phrase = self._filler_phrases[phrase_index % len(self._filler_phrases)]
+                    phrase_index += 1
+                    await self._play_filler(pending.utterance.satellite, phrase)
+                    if self._closed or pending.settled:
+                        return
+                    elapsed_ticks = (
+                        int((self._clock.now - next_filler_at) // self._filler_interval_s) + 1
+                    )
+                    next_filler_at += elapsed_ticks * self._filler_interval_s
         except asyncio.CancelledError:
             return
-        pending = self._pending.get(utterance_id)
-        if pending is None or self._closed:
+
+    def _satellite_lock(self, satellite: str) -> asyncio.Lock:
+        lock = self._satellite_locks.get(satellite)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._satellite_locks[satellite] = lock
+        return lock
+
+    async def _play_filler(self, satellite: str, text: str) -> None:
+        """Send one non-listening filler and wait for its playback to finish."""
+        if self._closed or self._satellite_reply_waiters.get(satellite, 0) > 0:
             return
-        pending.fallback_spoken = True
-        logger.info("no reply for %s within %.0fs; speaking fallback", utterance_id, FALLBACK_S)
-        await self._speak_fallback(pending.utterance, FALLBACK_NO_REPLY)
-        self._pending.pop(utterance_id, None)
+        lock = self._satellite_lock(satellite)
+        if lock.locked():
+            return
+        async with lock:
+            if self._closed or self._satellite_reply_waiters.get(satellite, 0) > 0:
+                return
+            client = self._client
+            if client is None:
+                return
+            try:
+                command_id = await client.send_command(
+                    "speak",
+                    satellite,
+                    {"text": text, "listen_after": False},
+                    expect_reply=True,
+                )
+            except _HUB_TRANSPORT_ERRORS:
+                logger.debug("filler speak to %s failed to send", satellite, exc_info=True)
+                return
+            try:
+                reply = await client.wait_reply(command_id, timeout_s=COMMAND_REPLY_TIMEOUT_S)
+            except asyncio.CancelledError:
+                task = asyncio.current_task()
+                if self._closed or (task is not None and task.cancelling() > 0):
+                    raise
+                logger.debug("filler speak to %s ack cancelled on hub disconnect", satellite)
+                return
+            except _HUB_TRANSPORT_ERRORS:
+                logger.debug("filler speak to %s ack not received", satellite, exc_info=True)
+                return
+            if reply.get("type") != "ack":
+                data = reply.get("data")
+                code = data.get("code") if isinstance(data, dict) else None
+                logger.debug("filler speak to %s skipped (%s)", satellite, code)
+                return
+            data = reply.get("data")
+            playback_id = data.get("playback_id") if isinstance(data, dict) else None
+            if not isinstance(playback_id, str) or not playback_id:
+                return
+            logger.debug("Satellite[%s] filler playback started (%s)", satellite, playback_id)
+            await self._wait_playback_finished(playback_id)
+
+    async def _wait_playback_finished(self, playback_id: str) -> None:
+        if self._closed:
+            return
+        try:
+            self._finished_playbacks.remove(playback_id)
+            return
+        except ValueError:
+            pass
+        done = asyncio.Event()
+        self._playback_waiters[playback_id] = done
+        events = (done, self._stop) if self._stop is not None else (done,)
+        try:
+            timed_out = await self._wait_clock_or_events(FILLER_PLAYBACK_TIMEOUT_S, events)
+            if timed_out and not done.is_set() and not self._closed:
+                logger.warning(
+                    "timed out waiting for filler playback_finished (%s)",
+                    playback_id,
+                )
+        finally:
+            self._playback_waiters.pop(playback_id, None)
 
     async def _on_handoff(self, item: _ReplyItem | _FailureItem) -> None:
         if self._closed:
@@ -390,12 +557,16 @@ class Bridge:
         if pending is None:
             logger.info("dropping late or unknown event for %s", item.utterance_id)
             return
-        if pending.fallback_spoken:
+        if pending.fallback_spoken or self._clock.now >= pending.fallback_deadline:
             logger.info("dropping late event for %s after fallback", item.utterance_id)
             return
         self._pending.pop(item.utterance_id, None)
+        pending.settled = True
+        pending.stop_filler.set()
         if pending.task is not None:
-            pending.task.cancel()
+            await pending.task
+        if self._closed:
+            return
         if isinstance(item, _FailureItem):
             logger.info("backend failure %s for %s", item.kind, item.utterance_id)
             await self._speak_fallback(pending.utterance, FALLBACK_FAILURE)
@@ -425,6 +596,20 @@ class Bridge:
 
     async def _speak(self, satellite: str, text: str) -> bool:
         """Send speak with listen_after, retrying busy for up to 20 s. Return True if acked."""
+        self._satellite_reply_waiters[satellite] = (
+            self._satellite_reply_waiters.get(satellite, 0) + 1
+        )
+        try:
+            async with self._satellite_lock(satellite):
+                return await self._speak_locked(satellite, text)
+        finally:
+            remaining = self._satellite_reply_waiters.get(satellite, 1) - 1
+            if remaining <= 0:
+                self._satellite_reply_waiters.pop(satellite, None)
+            else:
+                self._satellite_reply_waiters[satellite] = remaining
+
+    async def _speak_locked(self, satellite: str, text: str) -> bool:
         deadline = self._clock.now + BUSY_RETRY_FOR_S
         first = True
         while not self._closed:

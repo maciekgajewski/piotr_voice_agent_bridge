@@ -17,9 +17,10 @@ SpeakMode = Literal["ack", "busy", "busy_then_ack", "silent"]
 class FakeHub:
     """A minimal consumer-API stand-in: events in, commands recorded, acks/busy out."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, auto_finish_playback: bool = True) -> None:
         self.url = ""
         self.commands: list[dict[str, Any]] = []
+        self.busy_rejections: list[dict[str, Any]] = []
         self._server: Server | None = None
         self._connection: ServerConnection | None = None
         self._connected = asyncio.Event()
@@ -27,6 +28,8 @@ class FakeHub:
         self._speak_mode: SpeakMode = "ack"
         self._busy_left = 0
         self._playback_n = 0
+        self._auto_finish_playback = auto_finish_playback
+        self._open_playbacks: dict[str, str] = {}
 
     async def start(self) -> FakeHub:
         self._server = await serve(
@@ -136,6 +139,27 @@ class FakeHub:
                     f"hub received {len(found)} {typ!r} command(s), expected {count}"
                 ) from None
 
+    async def send_playback_finished(
+        self,
+        satellite: str,
+        playback_id: str,
+        *,
+        listening_for_follow_up: bool = False,
+    ) -> None:
+        if self._open_playbacks.get(satellite) == playback_id:
+            del self._open_playbacks[satellite]
+        await self._send(
+            {
+                "type": "playback_finished",
+                "satellite": satellite,
+                "ts": "2026-11-29T00:00:00.000Z",
+                "data": {
+                    "playback_id": playback_id,
+                    "listening_for_follow_up": listening_for_follow_up,
+                },
+            }
+        )
+
     async def send_raw(self, message: dict[str, Any]) -> None:
         await self._send(message)
 
@@ -196,10 +220,15 @@ class FakeHub:
                 )
             )
             return
-        if self._speak_mode == "busy" or (
-            self._speak_mode == "busy_then_ack" and self._busy_left > 0
+        is_open = isinstance(satellite, str) and satellite in self._open_playbacks
+        if (
+            is_open
+            or self._speak_mode == "busy"
+            or (self._speak_mode == "busy_then_ack" and self._busy_left > 0)
         ):
-            self._busy_left = max(0, self._busy_left - 1)
+            if not is_open:
+                self._busy_left = max(0, self._busy_left - 1)
+            self.busy_rejections.append(command)
             await connection.send(
                 json.dumps(
                     {
@@ -212,13 +241,34 @@ class FakeHub:
             )
             return
         self._playback_n += 1
+        playback_id = f"pb-{self._playback_n}"
         await connection.send(
             json.dumps(
                 {
                     "type": "ack",
                     "reply_to": command_id,
                     "satellite": satellite,
-                    "data": {"playback_id": f"pb-{self._playback_n}"},
+                    "data": {"playback_id": playback_id},
                 }
             )
         )
+        if self._auto_finish_playback:
+            data = command.get("data")
+            listen_after = (
+                bool(data.get("listen_after", False)) if isinstance(data, dict) else False
+            )
+            await connection.send(
+                json.dumps(
+                    {
+                        "type": "playback_finished",
+                        "satellite": satellite,
+                        "ts": "2026-11-29T00:00:00.000Z",
+                        "data": {
+                            "playback_id": playback_id,
+                            "listening_for_follow_up": listen_after,
+                        },
+                    }
+                )
+            )
+        elif isinstance(satellite, str):
+            self._open_playbacks[satellite] = playback_id
