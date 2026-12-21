@@ -64,6 +64,8 @@ def _post_reply(reply_url: str, utterance_id: str, text: str) -> int:
         # Positive: leading punctuation, whitespace, wake word, NFD
         ("  ... Zapytaj groka, jak się masz?  ", "jak się masz?"),
         ("- Powiedz grokowi — kup kawę", "kup kawę"),
+        ("Zapytaj Groka, -5 czy -10 jest większe?", "-5 czy -10 jest większe?"),
+        ("Zapytaj Groka -5 stopni", "-5 stopni"),
         ('Powiedz grokowi: "cześć"', '"cześć"'),
         ("Ryszardzie, zapytaj groka o pogodę", "o pogodę"),
         ("Ryszardzie, Ryszardzie! Powiedz grokowi, żeby przypomniał.", "żeby przypomniał."),
@@ -143,7 +145,7 @@ def test_routing_backend_dispatches_and_preserves_metadata() -> None:
     assert forwarded.area == "bedroom"
     assert forwarded.speaker == "Maciej"
     assert forwarded.follow_up is True
-    assert forwarded.history == routed.history
+    assert forwarded.history == ()
 
 
 def test_routing_backend_closes_both_even_if_default_raises() -> None:
@@ -248,12 +250,16 @@ webhook_url = "https://example.invalid/webhook"
                 text="Powiedz grokowi, żeby sprawdził pogodę",
                 speaker="Iza",
                 follow_up=False,
-                history=(),
+                history=(
+                    HistoryTurn(role="user", text="Prywatna rozmowa z OpenClaw"),
+                    HistoryTurn(role="assistant", text="Prywatna odpowiedź OpenClaw"),
+                ),
             )
         )
         webhook_server.wait_received(1)
         assert webhook_server.received[0].utterance_id == "gr-1"
         assert webhook_server.received[0].text == "żeby sprawdził pogodę"
+        assert webhook_server.received[0].history == ()
         assert len(openclaw_server.payloads) == 1
 
         # Deliver asynchronous Grok reply on /reply

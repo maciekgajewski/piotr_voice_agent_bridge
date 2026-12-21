@@ -13,3 +13,15 @@
 - Decided that an empty stripped remainder (e.g. `"Powiedz grokowi."`) returns
   `None` from `strip_grok_prefix`, falling through unmodified to OpenClaw so
   the user gets a natural conversational reply instead of an error fallback.
+- Opened PR #12 on `t014-grok-routing`.
+- Codex review round 1 found:
+  - P1: `RoutingBackend` forwarded `utterance.history` (populated from prior
+    OpenClaw turns) to `grok_webhook`. Fixed by clearing `history=()` on
+    Grok-routed utterances and asserting empty history in unit + integration
+    tests.
+  - P2: separator stripping removed leading `-` before negative numbers
+    (`Zapytaj Groka, -5 czy -10 jest większe?`). Fixed to keep `-` when
+    immediately followed by a digit, with regression cases added.
+  - P2: dual-backend config departs from the earlier one-backend-at-a-time
+    note in `docs/design.md` §2; this is Maciej's explicit requirement for
+    T-014 and is called out in the PR description.

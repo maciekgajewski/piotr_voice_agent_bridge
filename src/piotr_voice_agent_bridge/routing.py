@@ -88,8 +88,16 @@ def strip_grok_prefix(text: str) -> str | None:
         return None
 
     remainder = nfc[grok_match.end() :]
-    while (stripped := remainder.lstrip().lstrip(_SEP_PUNCTUATION)) != remainder:
-        remainder = stripped
+    while remainder:
+        if remainder[0].isspace():
+            remainder = remainder.lstrip()
+            continue
+        if remainder[0] == "-" and len(remainder) >= 2 and remainder[1].isdigit():
+            break
+        if remainder[0] in _SEP_PUNCTUATION:
+            remainder = remainder[1:]
+            continue
+        break
     remainder = remainder.rstrip()
     if not any(ch.isalnum() for ch in remainder):
         return None
@@ -108,7 +116,7 @@ class RoutingBackend:
         if remainder is None:
             self._default.submit(utterance)
             return
-        routed = replace(utterance, text=remainder)
+        routed = replace(utterance, text=remainder, history=())
         logger.info(
             "Satellite[%s] routing %s to grok_webhook",
             utterance.satellite,
