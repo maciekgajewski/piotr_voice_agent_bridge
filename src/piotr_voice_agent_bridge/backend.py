@@ -27,6 +27,7 @@ marshal may still run; the core must ignore callbacks after it has closed
 the backend.
 """
 
+import logging
 import threading
 import time
 from collections.abc import Callable
@@ -35,6 +36,8 @@ from typing import Literal, Protocol, assert_never, runtime_checkable
 from piotr_voice_agent_bridge.config import AppConfig
 from piotr_voice_agent_bridge.testing import FakeServer
 from piotr_voice_agent_bridge.utterance import Utterance
+
+logger = logging.getLogger(__name__)
 
 FailureKind = Literal["refused", "unreachable", "timeout"]
 ReplyCallback = Callable[[str, str], None]
@@ -380,7 +383,7 @@ def build_backend(
         settings = config.openclaw
         if settings is None:
             raise BackendError("openclaw settings are required")
-        return OpenclawBackend(
+        openclaw_backend = OpenclawBackend(
             on_reply,
             on_failure,
             base_url=settings.base_url,
@@ -389,4 +392,24 @@ def build_backend(
             timeout_s=settings.timeout_seconds,
             session_idle_s=settings.session_idle_seconds,
         )
+        if config.grok_webhook is None:
+            logger.info("grok_webhook is not configured; explicit Grok routing is inactive")
+            return openclaw_backend
+        from piotr_voice_agent_bridge.grok_webhook import REPLY_PORT, GrokWebhookBackend
+        from piotr_voice_agent_bridge.routing import RoutingBackend
+
+        grok_settings = config.grok_webhook
+        try:
+            grok_backend = GrokWebhookBackend(
+                on_reply,
+                on_failure,
+                webhook_url=grok_settings.webhook_url,
+                api_key=grok_settings.api_key,
+                reply_port=grok_reply_port if grok_reply_port is not None else REPLY_PORT,
+            )
+        except Exception:
+            openclaw_backend.close()
+            raise
+        logger.info("explicit Grok routing enabled (default=openclaw, grok=grok_webhook)")
+        return RoutingBackend(default=openclaw_backend, grok=grok_backend)
     assert_never(config.backend)

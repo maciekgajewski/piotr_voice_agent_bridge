@@ -24,3 +24,8 @@ websocket_url = "ws://127.0.0.1:8750/ws"
 # Optional. Idle timeout in seconds before a device starts a new
 # OpenClaw session. Default 3600 (1 hour). Must be a positive number.
 # session_idle_seconds = 3600
+
+# When backend = "openclaw", keeping [grok_webhook] above (with GROK_WEBHOOK_KEY
+# in secrets.env) enables explicit routing to Grok Bot for utterances starting
+# with "powiedz grokowi..." or "zapytaj groka...". Omit [grok_webhook] to use
+# OpenClaw only.
