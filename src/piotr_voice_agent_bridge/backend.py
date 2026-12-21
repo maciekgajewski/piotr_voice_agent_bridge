@@ -396,12 +396,13 @@ def build_backend(
             logger.info("grok_webhook is not configured; explicit Grok routing is inactive")
             return openclaw_backend
         from piotr_voice_agent_bridge.grok_webhook import REPLY_PORT, GrokWebhookBackend
-        from piotr_voice_agent_bridge.routing import RoutingBackend
+        from piotr_voice_agent_bridge.routing import GrokReplyGate, RoutingBackend
 
         grok_settings = config.grok_webhook
+        grok_reply_gate = GrokReplyGate(on_reply)
         try:
             grok_backend = GrokWebhookBackend(
-                on_reply,
+                grok_reply_gate,
                 on_failure,
                 webhook_url=grok_settings.webhook_url,
                 api_key=grok_settings.api_key,
@@ -411,5 +412,9 @@ def build_backend(
             openclaw_backend.close()
             raise
         logger.info("explicit Grok routing enabled (default=openclaw, grok=grok_webhook)")
-        return RoutingBackend(default=openclaw_backend, grok=grok_backend)
+        return RoutingBackend(
+            default=openclaw_backend,
+            grok=grok_backend,
+            grok_reply_gate=grok_reply_gate,
+        )
     assert_never(config.backend)

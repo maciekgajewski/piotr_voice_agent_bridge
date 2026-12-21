@@ -25,3 +25,14 @@
   - P2: dual-backend config departs from the earlier one-backend-at-a-time
     note in `docs/design.md` §2; this is Maciej's explicit requirement for
     T-014 and is called out in the PR description.
+- Codex review round 2 found:
+  - P1: GrokWebhookBackend shared on_reply with OpenclawBackend without
+    filtering by Grok-routed utterance IDs, so a /reply POST carrying an
+    OpenClaw utterance ID could consume an OpenClaw turn. Fixed with
+    GrokReplyGate (bounded set of Grok-submitted utterance IDs, registered
+    before submit() and discarded on synchronous submit error) plus an
+    integration test verifying spoofed OpenClaw IDs on /reply are dropped.
+  - P2: strip_grok_prefix did not verify a valid trailing boundary after the
+    Grok token, allowing compound identifiers like "Zapytaj grok_bot o pogodę"
+    to match. Fixed by requiring whitespace or separator punctuation right
+    after the Grok token, with negative regression cases added.

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import unicodedata
+from collections import deque
 from dataclasses import replace
 
-from piotr_voice_agent_bridge.backend import Backend
+from piotr_voice_agent_bridge.backend import Backend, ReplyCallback
 from piotr_voice_agent_bridge.utterance import Utterance
 
 logger = logging.getLogger(__name__)
@@ -88,6 +90,8 @@ def strip_grok_prefix(text: str) -> str | None:
         return None
 
     remainder = nfc[grok_match.end() :]
+    if remainder and not (remainder[0].isspace() or remainder[0] in _SEP_PUNCTUATION):
+        return None
     while remainder:
         if remainder[0].isspace():
             remainder = remainder.lstrip()
@@ -104,12 +108,58 @@ def strip_grok_prefix(text: str) -> str | None:
     return remainder
 
 
-class RoutingBackend:
-    """Route explicit Grok-prefixed utterances to ``grok``, everything else to ``default``."""
+_MAX_TRACKED_GROK_IDS = 256
 
-    def __init__(self, *, default: Backend, grok: Backend) -> None:
+
+class GrokReplyGate:
+    """Allow grok_webhook replies only for utterances explicitly routed to Grok."""
+
+    def __init__(self, on_reply: ReplyCallback, *, max_ids: int = _MAX_TRACKED_GROK_IDS) -> None:
+        self._on_reply = on_reply
+        self._max_ids = max_ids
+        self._lock = threading.Lock()
+        self._order: deque[str] = deque()
+        self._allowed: set[str] = set()
+
+    def register(self, utterance_id: str) -> None:
+        with self._lock:
+            if utterance_id in self._allowed:
+                return
+            if len(self._order) >= self._max_ids:
+                evicted = self._order.popleft()
+                self._allowed.discard(evicted)
+            self._order.append(utterance_id)
+            self._allowed.add(utterance_id)
+
+    def discard(self, utterance_id: str) -> None:
+        with self._lock:
+            self._allowed.discard(utterance_id)
+
+    def __call__(self, utterance_id: str, text: str) -> None:
+        with self._lock:
+            allowed = utterance_id in self._allowed
+        if not allowed:
+            logger.warning(
+                "ignoring grok_webhook reply for non-Grok utterance %s",
+                utterance_id,
+            )
+            return
+        self._on_reply(utterance_id, text)
+
+
+class RoutingBackend:
+    """Route explicit Grok-prefixed utterances to grok, everything else to default."""
+
+    def __init__(
+        self,
+        *,
+        default: Backend,
+        grok: Backend,
+        grok_reply_gate: GrokReplyGate | None = None,
+    ) -> None:
         self._default = default
         self._grok = grok
+        self._grok_reply_gate = grok_reply_gate
 
     def submit(self, utterance: Utterance) -> None:
         remainder = strip_grok_prefix(utterance.text)
@@ -122,7 +172,14 @@ class RoutingBackend:
             utterance.satellite,
             utterance.utterance_id,
         )
-        self._grok.submit(routed)
+        if self._grok_reply_gate is not None:
+            self._grok_reply_gate.register(routed.utterance_id)
+        try:
+            self._grok.submit(routed)
+        except Exception:
+            if self._grok_reply_gate is not None:
+                self._grok_reply_gate.discard(routed.utterance_id)
+            raise
 
     def close(self) -> None:
         try:

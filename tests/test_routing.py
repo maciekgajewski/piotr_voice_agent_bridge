@@ -90,6 +90,8 @@ def _post_reply(reply_url: str, utterance_id: str, text: str) -> int:
         ("Zapytaj mamę o pogodę", None),
         ("Powiedz mi co to jest grok", None),
         ("Powiedz grokbotowi o tym", None),
+        ("Zapytaj grok_bot o pogodę", None),
+        ("Powiedz grok/bot o pogodę", None),
         ("Ryszardzie, która jest godzina?", None),
         ("Ryszardzie", None),
         ("# zapytaj groka o pogodę", None),
@@ -261,6 +263,11 @@ webhook_url = "https://example.invalid/webhook"
         assert webhook_server.received[0].text == "żeby sprawdził pogodę"
         assert webhook_server.received[0].history == ()
         assert len(openclaw_server.payloads) == 1
+
+        # A /reply carrying an OpenClaw utterance_id must be ignored by the reply gate.
+        spoof_status = _post_reply(reply_url, "oc-1", "Podszyta odpowiedź z webhooka.")
+        assert spoof_status == 200
+        assert ("oc-1", "Podszyta odpowiedź z webhooka.") not in collected.replies
 
         # Deliver asynchronous Grok reply on /reply
         status = _post_reply(reply_url, "gr-1", "Jutro będzie słonecznie.")
