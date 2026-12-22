@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 from collections import deque
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -51,6 +52,7 @@ class FakeOpenclawServer(FakeServer):
     ) -> None:
         super().__init__(gate_open=gate_open, gate_timeout_s=gate_timeout_s)
         self.auto_reply = auto_reply
+        self.reply_by_model: Callable[[dict[str, object]], tuple[int, bytes]] | None = None
         self.redirect_target: str | None = None
         self.fixed_status: int | None = None
         self.fixed_body: bytes | None = None
@@ -191,6 +193,10 @@ class _OpenclawHandler(BaseHTTPRequestHandler):
             return
         if fixed_status is not None:
             self._send(fixed_status, fixed_body if fixed_body is not None else b"{}")
+            return
+        if fake.reply_by_model is not None:
+            cb_status, cb_body = fake.reply_by_model(payload)
+            self._send(cb_status, cb_body)
             return
         if auto_reply is not None:
             self._send(200, chat_completions_body(auto_reply))

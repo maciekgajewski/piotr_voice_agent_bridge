@@ -22,6 +22,12 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import ParseResult, urlparse
 
+from piotr_voice_agent_bridge.cascade import (
+    DEFAULT_ERROR_MESSAGES,
+    DEFAULT_ESCALATE_LEG1_TIMEOUT_S,
+    DEFAULT_ESCALATE_MODEL,
+)
+
 CONFIG_FILENAME = "config.toml"
 DEFAULT_HUB_URL = "ws://127.0.0.1:8750/ws"
 DEFAULT_DEDUPE_WINDOW_S = 3.0
@@ -35,6 +41,9 @@ DEFAULT_OPENCLAW_SESSION_IDLE_S = 3600.0
 # with a letter or digit. fullmatch plus ASCII rejects trailing newlines
 # and non-ASCII characters.
 _OPENCLAW_MODEL_RE = re.compile(r"openclaw/[A-Za-z0-9][A-Za-z0-9_-]{0,63}", re.ASCII)
+_ERROR_CODE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", re.ASCII)
+DEFAULT_OPENCLAW_ESCALATE_MODEL = DEFAULT_ESCALATE_MODEL
+DEFAULT_OPENCLAW_ESCALATE_LEG1_TIMEOUT_S = DEFAULT_ESCALATE_LEG1_TIMEOUT_S
 
 PRODUCTION_CONFIG_DIRNAME = Path(".config") / "piotr_voice_agent_bridge"
 
@@ -79,6 +88,9 @@ class OpenclawSettings:
     timeout_seconds: float
     api_key: Secret
     session_idle_seconds: float = DEFAULT_OPENCLAW_SESSION_IDLE_S
+    escalate_model: str | None = None
+    escalate_leg1_timeout_s: float = DEFAULT_OPENCLAW_ESCALATE_LEG1_TIMEOUT_S
+    error_messages: Mapping[str, str] = field(default_factory=lambda: dict(DEFAULT_ERROR_MESSAGES))
 
 
 @dataclass(frozen=True, slots=True)
@@ -404,10 +416,46 @@ def _parse_openclaw(section: object, secrets: Mapping[str, Secret]) -> OpenclawS
         raise ConfigError("openclaw.session_idle_seconds must be a positive number") from None
     if not math.isfinite(session_idle_seconds) or session_idle_seconds <= 0:
         raise ConfigError("openclaw.session_idle_seconds must be a positive number")
+    raw_esc = raw.get("escalate_model", DEFAULT_OPENCLAW_ESCALATE_MODEL)
+    escalate_model: str | None
+    if raw_esc == "":
+        escalate_model = None
+    elif isinstance(raw_esc, str) and _OPENCLAW_MODEL_RE.fullmatch(raw_esc) is not None:
+        escalate_model = None if raw_esc == model else raw_esc
+    else:
+        raise ConfigError(
+            "openclaw.escalate_model must be empty or openclaw/<agentId> with an agent id "
+            "of 1-64 ASCII letters, digits, _ or -, starting with a letter or digit"
+        )
+    raw_leg1 = raw.get("escalate_leg1_timeout_s", DEFAULT_OPENCLAW_ESCALATE_LEG1_TIMEOUT_S)
+    if isinstance(raw_leg1, bool) or not isinstance(raw_leg1, (int, float)):
+        raise ConfigError("openclaw.escalate_leg1_timeout_s must be a positive number under 85")
+    try:
+        escalate_leg1_timeout_s = float(raw_leg1)
+    except OverflowError:
+        raise ConfigError(
+            "openclaw.escalate_leg1_timeout_s must be a positive number under 85"
+        ) from None
+    if not math.isfinite(escalate_leg1_timeout_s) or not (0 < escalate_leg1_timeout_s < 85.0):
+        raise ConfigError("openclaw.escalate_leg1_timeout_s must be a positive number under 85")
+    error_messages: dict[str, str] = dict(DEFAULT_ERROR_MESSAGES)
+    raw_errors = raw.get("error_messages")
+    if raw_errors is not None:
+        if not isinstance(raw_errors, dict):
+            raise ConfigError("openclaw.error_messages must be a table")
+        for err_key, err_val in raw_errors.items():
+            if not isinstance(err_key, str) or _ERROR_CODE_RE.fullmatch(err_key) is None:
+                raise ConfigError("openclaw.error_messages keys must be valid error codes")
+            if not isinstance(err_val, str) or not err_val.strip():
+                raise ConfigError("openclaw.error_messages values must be non-empty strings")
+            error_messages[err_key.lower()] = err_val.strip()
     return OpenclawSettings(
         base_url=base_url,
         model=model,
         timeout_seconds=85.0,
         api_key=_require_secret(secrets, "OPENCLAW_TOKEN"),
         session_idle_seconds=session_idle_seconds,
+        escalate_model=escalate_model,
+        escalate_leg1_timeout_s=escalate_leg1_timeout_s,
+        error_messages=error_messages,
     )

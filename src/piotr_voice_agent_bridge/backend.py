@@ -391,6 +391,9 @@ def build_backend(
             model=settings.model,
             timeout_s=settings.timeout_seconds,
             session_idle_s=settings.session_idle_seconds,
+            escalate_model=settings.escalate_model,
+            escalate_leg1_timeout_s=settings.escalate_leg1_timeout_s,
+            error_messages=settings.error_messages,
         )
         if config.grok_webhook is None:
             logger.info("grok_webhook is not configured; explicit Grok routing is inactive")

@@ -38,6 +38,15 @@ backend = "openclaw"
 # Optional. Idle timeout in seconds before a device starts a new
 # OpenClaw session. Default 3600 (1 hour). Must be a positive number.
 # session_idle_seconds = 3600
+# Optional. Escalation target for the T-016 two-stage voice cascade.
+# Default "openclaw/main". Set to "" to disable escalation.
+# escalate_model = "openclaw/main"
+# Optional. Leg 1 timeout cap in seconds (positive, under 85). Default 15.
+# escalate_leg1_timeout_s = 15
+# Optional. Polish spoken messages for terminal Leg 1 error codes:
+# [openclaw.error_messages]
+# ha_unavailable = "Home Assistant jest teraz niedostępny."
+# timeout = "Przekroczono czas odpowiedzi."
 # The client timeout is fixed at 85 seconds and starts when `submit`
 # begins. Setting timeout_seconds is rejected.
 ```

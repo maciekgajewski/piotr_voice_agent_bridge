@@ -163,7 +163,12 @@ class TestOpenclawContract(BackendContractSuite):
         user = payload.get("user")
         assert isinstance(user, str)
         assert re.fullmatch(r"voice-sat-a-\d{8}T\d{6}Z", user)
-        assert payload["messages"] == messages_from_utterance(utterance)  # type: ignore[arg-type]
+        msgs = payload["messages"]
+        assert isinstance(msgs, list) and len(msgs) == 2
+        assert str(msgs[0]["content"]).startswith("Current local date and time: ")
+        expected_msgs = messages_from_utterance(utterance)  # type: ignore[arg-type]
+        assert str(msgs[0]["content"]).endswith(expected_msgs[0]["content"])
+        assert msgs[1] == expected_msgs[1]
 
 
 def test_configured_openclaw_model_reaches_the_payload(tmp_path: Path) -> None:
@@ -211,7 +216,11 @@ def test_chat_sends_bearer_and_messages() -> None:
         collected.wait_replies(1)
         assert server.last_authorization == "Bearer test-openclaw-token"
         assert server.payloads[0]["model"] == DEFAULT_MODEL
-        assert server.payloads[0]["messages"] == messages_from_utterance(utterance)
+        msgs = server.payloads[0]["messages"]
+        assert isinstance(msgs, list) and len(msgs) == 2
+        assert str(msgs[0]["content"]).startswith("Current local date and time: ")
+        assert str(msgs[0]["content"]).endswith(messages_from_utterance(utterance)[0]["content"])
+        assert msgs[1] == messages_from_utterance(utterance)[1]
         assert collected.replies == [("utt-1", "Tak, słyszę.")]
         assert collected.failures == []
     finally:
@@ -815,7 +824,9 @@ def test_speaker_change_transitions_and_session_reset() -> None:
             assert isinstance(msgs, list)
             content = msgs[0]["content"]
             assert isinstance(content, str)
-            return content.splitlines()
+            all_lines = content.splitlines()
+            assert all_lines[0].startswith("Current local date and time: ")
+            return all_lines[1:]
 
         # 1. First message of session (Maciej): no speaker-change note.
         lines = send("u1", "Maciej")
@@ -915,7 +926,7 @@ def test_history_not_resent_when_session_is_used() -> None:
 def test_configured_session_idle_seconds_reaches_backend(tmp_path: Path) -> None:
     tmp_path.chmod(0o700)
     (tmp_path / "config.toml").write_text(
-        'backend = "openclaw"\n\n[openclaw]\nsession_idle_seconds = 120\n',
+        'backend = "openclaw"\n\n[openclaw]\nsession_idle_seconds = 120\nescalate_model = ""\n',
         encoding="utf-8",
     )
     env_path = tmp_path / "secrets.env"
@@ -1096,7 +1107,9 @@ def _system_lines(server: FakeOpenclawServer) -> list[str]:
     assert isinstance(msgs, list)
     content = msgs[0]["content"]
     assert isinstance(content, str)
-    return content.splitlines()
+    all_lines = content.splitlines()
+    assert all_lines[0].startswith("Current local date and time: ")
+    return all_lines[1:]
 
 
 def test_undelivered_post_rolls_back_session_state() -> None:

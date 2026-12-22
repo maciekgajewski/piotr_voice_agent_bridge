@@ -26,3 +26,4 @@
   cross-agent tools; kept the bridge cascade. `openclaw` CLI is not on
   grok-developer's PATH, so no local version check. Recorded manager defaults
   for Q2–Q4; Q1 open.
+- Maciej approved the T-016 design (12:58 CET) with Q2-Q4 defaults. Implemented cascade.py, config.py, backend.py, openclaw_backend.py, docs/example config updates, and unit/integration tests in test_cascade.py.

@@ -200,6 +200,7 @@ def test_dual_backend_routes_and_isolates_openclaw_session(tmp_path: Path) -> No
 
 [openclaw]
 base_url = "{openclaw_server.url}"
+escalate_model = ""
 
 [grok_webhook]
 webhook_url = "https://example.invalid/webhook"

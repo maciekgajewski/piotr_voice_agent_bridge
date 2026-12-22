@@ -22,8 +22,8 @@ import socket
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Protocol
 from urllib.parse import urlparse
@@ -34,6 +34,17 @@ from piotr_voice_agent_bridge.backend import (
     FailureCallback,
     FailureKind,
     ReplyCallback,
+)
+from piotr_voice_agent_bridge.cascade import (
+    DEFAULT_ERROR_MESSAGES,
+    DEFAULT_ESCALATE_LEG1_TIMEOUT_S,
+    LEG1_RESPONSE_FORMAT,
+    MAX_ESCALATION_CONTEXT_TURNS,
+    VOICE_CASCADE_INSTRUCTION,
+    format_local_time_line,
+    format_recent_context,
+    parse_leg1_reply,
+    resolve_error_speech,
 )
 from piotr_voice_agent_bridge.config import DEFAULT_OPENCLAW_SESSION_IDLE_S, Secret
 from piotr_voice_agent_bridge.utterance import Utterance
@@ -139,10 +150,23 @@ def system_content(
     utterance: Utterance,
     *,
     speaker_change_note: str | None = None,
+    wall_ts: float | None = None,
+    cascade_leg1: bool = False,
+    recent_turns: Sequence[tuple[str, str]] = (),
 ) -> str:
-    lines = [SYSTEM_PROMPT, speaker_area_line(utterance)]
+    lines: list[str] = []
+    if wall_ts is not None:
+        lines.append(format_local_time_line(wall_ts))
+    lines.append(SYSTEM_PROMPT)
+    lines.append(speaker_area_line(utterance))
     if speaker_change_note is not None:
         lines.append(speaker_change_note)
+    if cascade_leg1:
+        lines.append(VOICE_CASCADE_INSTRUCTION)
+    else:
+        context_block = format_recent_context(recent_turns)
+        if context_block is not None:
+            lines.append(context_block)
     return "\n".join(lines)
 
 
@@ -150,16 +174,25 @@ def messages_from_utterance(
     utterance: Utterance,
     *,
     speaker_change_note: str | None = None,
+    wall_ts: float | None = None,
+    cascade_leg1: bool = False,
+    recent_turns: Sequence[tuple[str, str]] = (),
 ) -> list[dict[str, str]]:
     """Build the chat-completions messages: system and latest user text.
 
     OpenClaw holds per-session history under the user key, so bridge-side
-    history is not resent.
+    history is only passed as a short rolling context block on escalation.
     """
     return [
         {
             "role": "system",
-            "content": system_content(utterance, speaker_change_note=speaker_change_note),
+            "content": system_content(
+                utterance,
+                speaker_change_note=speaker_change_note,
+                wall_ts=wall_ts,
+                cascade_leg1=cascade_leg1,
+                recent_turns=recent_turns,
+            ),
         },
         {"role": "user", "content": utterance.text},
     ]
@@ -171,14 +204,26 @@ def chat_payload(
     model: str = DEFAULT_MODEL,
     session_key: str | None = None,
     speaker_change_note: str | None = None,
+    wall_ts: float | None = None,
+    cascade_leg1: bool = False,
+    recent_turns: Sequence[tuple[str, str]] = (),
+    response_format: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     payload: dict[str, object] = {
         "model": model,
         "stream": False,
-        "messages": messages_from_utterance(utterance, speaker_change_note=speaker_change_note),
+        "messages": messages_from_utterance(
+            utterance,
+            speaker_change_note=speaker_change_note,
+            wall_ts=wall_ts,
+            cascade_leg1=cascade_leg1,
+            recent_turns=recent_turns,
+        ),
     }
     if session_key is not None:
         payload["user"] = session_key
+    if response_format is not None:
+        payload["response_format"] = dict(response_format)
     return payload
 
 
@@ -187,6 +232,9 @@ class _DeviceSession:
     session_key: str
     last_request_at: float
     last_known_speaker: str | None
+    recent_turns: deque[tuple[str, str]] = field(
+        default_factory=lambda: deque(maxlen=MAX_ESCALATION_CONTEXT_TURNS)
+    )
 
 
 def _require_loopback_url(base_url: str) -> tuple[str, str, int, str]:
@@ -345,6 +393,9 @@ class OpenclawBackend:
         model: str = DEFAULT_MODEL,
         timeout_s: float = OPENCLAW_TIMEOUT_S,
         session_idle_s: float = DEFAULT_SESSION_IDLE_S,
+        escalate_model: str | None = None,
+        escalate_leg1_timeout_s: float = DEFAULT_ESCALATE_LEG1_TIMEOUT_S,
+        error_messages: Mapping[str, str] | None = None,
         pending_limit: int = 32,
         clock: Clock | None = None,
         wall_start: float | None = None,
@@ -370,7 +421,21 @@ class OpenclawBackend:
         self._api_key = api_key
         self._model = model
         self._timeout_s = timeout_s
+        if (
+            isinstance(escalate_leg1_timeout_s, bool)
+            or not math.isfinite(escalate_leg1_timeout_s)
+            or escalate_leg1_timeout_s <= 0
+        ):
+            raise ValueError("escalate_leg1_timeout_s must be a positive finite number")
         self._session_idle_s = float(session_idle_s)
+        self._escalate_model: str | None = (
+            escalate_model if escalate_model and escalate_model != model else None
+        )
+        self._escalate_leg1_timeout_s = float(escalate_leg1_timeout_s)
+        self._error_messages: dict[str, str] = (
+            dict(error_messages) if error_messages is not None else dict(DEFAULT_ERROR_MESSAGES)
+        )
+        self._response_format_supported = True
         self.pending_limit = pending_limit
         self._clock: Clock = clock if clock is not None else WallClock()
         self._wall_start = time.time() if wall_start is None else float(wall_start)
@@ -512,14 +577,69 @@ class OpenclawBackend:
                 del self._device_queues[utterance.satellite]
         self._turn.notify_all()
 
+    def _current_wall_ts(self) -> float:
+        return self._wall_start + (self._clock.now - self._clock_start)
+
+    def _run_leg(
+        self,
+        utterance: Utterance,
+        *,
+        model: str,
+        clock_deadline: float,
+        wall_deadline: float,
+        conn_holder: list[http.client.HTTPConnection],
+        session_key: str,
+        speaker_change_note: str | None,
+        wall_ts: float,
+        cascade_leg1: bool,
+        recent_turns: Sequence[tuple[str, str]],
+        response_format: Mapping[str, object] | None,
+    ) -> tuple[int, str | None, FailureKind | None, bool, int]:
+        sent = [False]
+        observed_status = [0]
+        try:
+            status, raw = self._post_with_deadline(
+                utterance,
+                clock_deadline,
+                conn_holder,
+                model=model,
+                session_key=session_key,
+                speaker_change_note=speaker_change_note,
+                wall_ts=wall_ts,
+                cascade_leg1=cascade_leg1,
+                recent_turns=recent_turns,
+                response_format=response_format,
+                sent=sent,
+                observed_status=observed_status,
+                wall_deadline=wall_deadline,
+            )
+        except TimeoutError:
+            return observed_status[0], None, "timeout", sent[0], observed_status[0]
+        except _OversizeReply:
+            logger.info("openclaw refused %s: oversize body", utterance.utterance_id)
+            return observed_status[0], None, "refused", sent[0], observed_status[0]
+        except OSError:
+            return observed_status[0], None, "unreachable", sent[0], observed_status[0]
+        if status == 200:
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                logger.info("openclaw refused %s: invalid JSON", utterance.utterance_id)
+                return status, None, "refused", sent[0], status
+            content = _content_from_response(payload)
+            if content is None:
+                logger.info("openclaw refused %s: missing content", utterance.utterance_id)
+                return status, None, "refused", sent[0], status
+            return status, content, None, sent[0], status
+        logger.info("openclaw refused %s with HTTP %s", utterance.utterance_id, status)
+        return status, None, "refused", sent[0], status
+
     def _post(self, utterance: Utterance, clock_deadline: float, wall_deadline: float) -> None:
         failure: FailureKind | None = None
         accepted = False
         handled = False
         text = ""
-        status = 0
-        sent = [False]
-        observed_status = [0]
+        leg_attempts: list[tuple[bool, int]] = []
         created: _DeviceSession | None = None
         snapshot: _DeviceSession | None = None
         conn_holder: list[http.client.HTTPConnection] = []
@@ -530,48 +650,163 @@ class OpenclawBackend:
                 self._acquire_device(utterance, clock_deadline, wall_deadline)
                 with self._lock:
                     previous = self._sessions.get(utterance.satellite)
-                    snapshot = replace(previous) if previous is not None else None
+                    snapshot = (
+                        _DeviceSession(
+                            session_key=previous.session_key,
+                            last_request_at=previous.last_request_at,
+                            last_known_speaker=previous.last_known_speaker,
+                            recent_turns=deque(
+                                previous.recent_turns, maxlen=MAX_ESCALATION_CONTEXT_TURNS
+                            ),
+                        )
+                        if previous is not None
+                        else None
+                    )
                     session_key, speaker_change_note = self._prepare_session(
                         utterance, self._clock.now
                     )
                     created = self._sessions[utterance.satellite]
-                status, raw = self._post_with_deadline(
-                    utterance,
-                    clock_deadline,
-                    conn_holder,
-                    session_key=session_key,
-                    speaker_change_note=speaker_change_note,
-                    sent=sent,
-                    observed_status=observed_status,
-                    wall_deadline=wall_deadline,
-                )
+                    prior_recent_turns = tuple(created.recent_turns)
+                wall_ts = self._current_wall_ts()
+                if self._escalate_model is None:
+                    _st, content, leg_failure, leg_sent, leg_obs = self._run_leg(
+                        utterance,
+                        model=self._model,
+                        clock_deadline=clock_deadline,
+                        wall_deadline=wall_deadline,
+                        conn_holder=conn_holder,
+                        session_key=session_key,
+                        speaker_change_note=speaker_change_note,
+                        wall_ts=wall_ts,
+                        cascade_leg1=False,
+                        recent_turns=(),
+                        response_format=None,
+                    )
+                    leg_attempts.append((leg_sent, leg_obs))
+                    if content is not None:
+                        accepted = True
+                        text = content
+                    else:
+                        failure = leg_failure
+                else:
+                    leg1_clock_deadline = min(
+                        clock_deadline, self._clock.now + self._escalate_leg1_timeout_s
+                    )
+                    leg1_wall_deadline = min(
+                        wall_deadline, time.monotonic() + self._escalate_leg1_timeout_s
+                    )
+                    with self._lock:
+                        use_rf = self._response_format_supported
+                    st1, content1, fail1, sent1, obs1 = self._run_leg(
+                        utterance,
+                        model=self._model,
+                        clock_deadline=leg1_clock_deadline,
+                        wall_deadline=leg1_wall_deadline,
+                        conn_holder=conn_holder,
+                        session_key=session_key,
+                        speaker_change_note=speaker_change_note,
+                        wall_ts=wall_ts,
+                        cascade_leg1=True,
+                        recent_turns=(),
+                        response_format=LEG1_RESPONSE_FORMAT if use_rf else None,
+                    )
+                    leg_attempts.append((sent1, obs1))
+                    if (
+                        st1 == 400
+                        and use_rf
+                        and not self._abort.is_set()
+                        and self._clock.now < leg1_clock_deadline
+                        and time.monotonic() < leg1_wall_deadline
+                    ):
+                        with self._lock:
+                            was_supported = self._response_format_supported
+                            self._response_format_supported = False
+                        if was_supported:
+                            logger.info(
+                                "openclaw rejected response_format with HTTP 400; "
+                                "falling back to tagged-prefix prompt"
+                            )
+                        st1, content1, fail1, sent1, obs1 = self._run_leg(
+                            utterance,
+                            model=self._model,
+                            clock_deadline=leg1_clock_deadline,
+                            wall_deadline=leg1_wall_deadline,
+                            conn_holder=conn_holder,
+                            session_key=session_key,
+                            speaker_change_note=speaker_change_note,
+                            wall_ts=wall_ts,
+                            cascade_leg1=True,
+                            recent_turns=(),
+                            response_format=None,
+                        )
+                        leg_attempts.append((sent1, obs1))
+                    escalate_reason: str | None = None
+                    if content1 is not None:
+                        decision = parse_leg1_reply(content1)
+                        if decision.kind == "ok":
+                            accepted = True
+                            text = decision.speech
+                        elif decision.kind == "error":
+                            err_speech = resolve_error_speech(decision.code, self._error_messages)
+                            if err_speech is not None:
+                                accepted = True
+                                text = err_speech
+                            else:
+                                escalate_reason = f"unknown_error:{decision.code}"
+                        else:
+                            escalate_reason = decision.reason or "escalate"
+                    elif (
+                        fail1 == "timeout"
+                        and not self._abort.is_set()
+                        and self._clock.now < clock_deadline
+                        and time.monotonic() < wall_deadline
+                    ):
+                        escalate_reason = "leg1_timeout"
+                    elif (
+                        fail1 == "refused"
+                        and st1 not in (401, 403)
+                        and (st1 == 0 or st1 == 200 or st1 >= 500)
+                    ):
+                        escalate_reason = f"leg1_http_{st1}"
+                    else:
+                        failure = fail1
+                    if escalate_reason is not None:
+                        if (
+                            self._abort.is_set()
+                            or self._clock.now >= clock_deadline
+                            or time.monotonic() >= wall_deadline
+                        ):
+                            failure = "timeout"
+                        else:
+                            logger.info(
+                                "Satellite[%s] escalating %s from %s to %s (%s)",
+                                utterance.satellite,
+                                utterance.utterance_id,
+                                self._model,
+                                self._escalate_model,
+                                escalate_reason,
+                            )
+                            _st2, content2, fail2, sent2, obs2 = self._run_leg(
+                                utterance,
+                                model=self._escalate_model,
+                                clock_deadline=clock_deadline,
+                                wall_deadline=wall_deadline,
+                                conn_holder=conn_holder,
+                                session_key=session_key,
+                                speaker_change_note=speaker_change_note,
+                                wall_ts=self._current_wall_ts(),
+                                cascade_leg1=False,
+                                recent_turns=prior_recent_turns,
+                                response_format=None,
+                            )
+                            leg_attempts.append((sent2, obs2))
+                            if content2 is not None:
+                                accepted = True
+                                text = content2
+                            else:
+                                failure = fail2
             except TimeoutError:
                 failure = "timeout"
-            except _OversizeReply:
-                failure = "refused"
-                logger.info("openclaw refused %s: oversize body", utterance.utterance_id)
-            except OSError:
-                failure = "unreachable"
-            else:
-                if status == 200:
-                    try:
-                        payload = json.loads(raw.decode("utf-8"))
-                    except (UnicodeDecodeError, json.JSONDecodeError):
-                        failure = "refused"
-                        logger.info("openclaw refused %s: invalid JSON", utterance.utterance_id)
-                    else:
-                        content = _content_from_response(payload)
-                        if content is None:
-                            failure = "refused"
-                            logger.info(
-                                "openclaw refused %s: missing content", utterance.utterance_id
-                            )
-                        else:
-                            accepted = True
-                            text = content
-                else:
-                    failure = "refused"
-                    logger.info("openclaw refused %s with HTTP %s", utterance.utterance_id, status)
             if accepted:
                 with self._lock:
                     if (
@@ -583,6 +818,11 @@ class OpenclawBackend:
                         handled = True
                     else:
                         self._handled.add(utterance.utterance_id)
+                        if (
+                            created is not None
+                            and self._sessions.get(utterance.satellite) is created
+                        ):
+                            created.recent_turns.append((utterance.text, text))
                 if accepted:
                     logger.info("openclaw reply for %s", utterance.utterance_id)
                     self._invoke(self._on_reply, utterance.utterance_id, text)
@@ -597,11 +837,12 @@ class OpenclawBackend:
             )
         finally:
             # Roll back session state only when openclaw certainly never ran
-            # this turn: nothing was written (connect error), or it answered
-            # 4xx (rejected before the agent ran). Timeouts, read errors and
-            # 5xx after sending are ambiguous, so the state is kept.
-            code = status or observed_status[0]
-            not_delivered = not accepted and (not sent[0] or 400 <= code < 500)
+            # any leg of this turn: nothing was written (connect error), or
+            # every attempted leg returned 4xx.
+            any_delivered = any(
+                leg_sent and not (400 <= leg_code < 500) for leg_sent, leg_code in leg_attempts
+            )
+            not_delivered = not accepted and not any_delivered
             if created is not None and not_delivered:
                 with self._lock:
                     if self._sessions.get(utterance.satellite) is created:
@@ -609,8 +850,6 @@ class OpenclawBackend:
                             del self._sessions[utterance.satellite]
                         else:
                             self._sessions[utterance.satellite] = snapshot
-            # Always leave the device queue (a no-op if acquire already did),
-            # so an unexpected error can never block later turns.
             with self._turn:
                 self._leave_device_locked(utterance)
             with self._lock:
@@ -634,8 +873,13 @@ class OpenclawBackend:
         clock_deadline: float,
         conn_holder: list[http.client.HTTPConnection],
         *,
+        model: str,
         session_key: str,
         speaker_change_note: str | None,
+        wall_ts: float,
+        cascade_leg1: bool,
+        recent_turns: Sequence[tuple[str, str]],
+        response_format: Mapping[str, object] | None,
         sent: list[bool],
         observed_status: list[int],
         wall_deadline: float,
@@ -652,9 +896,13 @@ class OpenclawBackend:
                         self._base_url,
                         chat_payload(
                             utterance,
-                            model=self._model,
+                            model=model,
                             session_key=session_key,
                             speaker_change_note=speaker_change_note,
+                            wall_ts=wall_ts,
+                            cascade_leg1=cascade_leg1,
+                            recent_turns=recent_turns,
+                            response_format=response_format,
                         ),
                         self._api_key,
                         clock_deadline,
@@ -679,13 +927,10 @@ class OpenclawBackend:
         while not finished.wait(timeout=0.02):
             if self._abort.is_set() or expired():
                 _abort_connections(conn_holder)
-                # Keep this request's slot charged until the HTTP thread
-                # exits; conn.close() alone may not interrupt a body read.
                 while not finished.wait(timeout=0.02):
                     _abort_connections(conn_holder)
                 break
         if result:
-            # Kept for rollback even if the deadline below wins the race.
             observed_status[0] = result[0][0]
         if expired() or self._abort.is_set():
             raise TimeoutError("openclaw POST timed out")

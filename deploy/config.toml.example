@@ -24,6 +24,16 @@ websocket_url = "ws://127.0.0.1:8750/ws"
 # Optional. Idle timeout in seconds before a device starts a new
 # OpenClaw session. Default 3600 (1 hour). Must be a positive number.
 # session_idle_seconds = 3600
+# Optional. Target agent for T-016 voice escalation cascade. Default
+# "openclaw/main". Set to "" to disable escalation (or if model is already
+# openclaw/main).
+# escalate_model = "openclaw/main"
+# Optional. Leg 1 timeout cap in seconds (< 85). Default 15.
+# escalate_leg1_timeout_s = 15
+# Optional. Spoken Polish replies for terminal error codes from Leg 1:
+# [openclaw.error_messages]
+# ha_unavailable = "Home Assistant jest teraz niedostępny."
+# timeout = "Przekroczono czas odpowiedzi."
 
 # When backend = "openclaw", keeping [grok_webhook] above (with GROK_WEBHOOK_KEY
 # in secrets.env) enables explicit routing to Grok Bot for utterances starting
