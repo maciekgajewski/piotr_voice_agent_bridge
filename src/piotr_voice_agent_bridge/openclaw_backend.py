@@ -90,8 +90,9 @@ class _OversizeReply(Exception):
 def _abort_connections(holders: list[http.client.HTTPConnection]) -> None:
     """Force pending HTTP I/O to fail so a cancelled worker can exit."""
     for conn in list(holders):
-        sock = getattr(conn, "sock", None)
-        if sock is not None:
+        for sock in (getattr(conn, "sock", None), getattr(conn, "_active_response_sock", None)):
+            if sock is None:
+                continue
             try:
                 sock.shutdown(socket.SHUT_RDWR)
             except OSError:
@@ -251,7 +252,7 @@ def _require_loopback_url(base_url: str) -> tuple[str, str, int, str]:
     return parsed.scheme, host, int(port), path
 
 
-def _content_from_response(payload: object) -> str | None:
+def _content_from_response(payload: object, *, allow_empty: bool = False) -> str | None:
     if not isinstance(payload, dict):
         return None
     choices = payload.get("choices")
@@ -264,13 +265,26 @@ def _content_from_response(payload: object) -> str | None:
     if not isinstance(message, dict):
         return None
     content = message.get("content")
-    if not isinstance(content, str) or not content:
+    if not isinstance(content, str) or (not allow_empty and not content):
         return None
     return content
 
 
-def _read_body(response: http.client.HTTPResponse, max_size: int) -> bytes:
+def _response_socket(response: http.client.HTTPResponse) -> socket.socket | None:
+    raw = getattr(getattr(response, "fp", None), "raw", None)
+    sock = getattr(raw, "_sock", None)
+    return sock if isinstance(sock, socket.socket) else None
+
+
+def _read_body(
+    response: http.client.HTTPResponse,
+    max_size: int,
+    *,
+    remaining: Callable[[], float],
+) -> bytes:
+    sock = _response_socket(response)
     length_header = response.getheader("Content-Length")
+    target: int | None = None
     if length_header is not None:
         try:
             length = int(length_header)
@@ -278,11 +292,19 @@ def _read_body(response: http.client.HTTPResponse, max_size: int) -> bytes:
             raise _OversizeReply from None
         if length < 0 or length > max_size:
             raise _OversizeReply
-        return response.read(length)
+        target = length
     chunks: list[bytes] = []
     got = 0
     while True:
-        chunk = response.read(min(4096, max_size + 1 - got))
+        if target is not None and got >= target:
+            break
+        left = remaining()
+        if left <= 0:
+            raise TimeoutError("openclaw POST timed out")
+        if sock is not None:
+            sock.settimeout(left)
+        want = min(4096, target - got) if target is not None else min(4096, max_size + 1 - got)
+        chunk = response.read(want)
         if not chunk:
             break
         got += len(chunk)
@@ -350,10 +372,13 @@ def post_chat_completions(
         if conn.sock is not None:
             conn.sock.settimeout(left)
         response = conn.getresponse()
+        resp_sock = _response_socket(response)
+        if resp_sock is not None:
+            conn._active_response_sock = resp_sock  # type: ignore[attr-defined]
         status = int(response.status)
         if status != 200:
             return status, b""
-        raw = _read_body(response, max_body)
+        raw = _read_body(response, max_body, remaining=remaining)
         return status, raw
     except TimeoutError:
         raise
@@ -626,7 +651,7 @@ class OpenclawBackend:
             except (UnicodeDecodeError, json.JSONDecodeError):
                 logger.info("openclaw refused %s: invalid JSON", utterance.utterance_id)
                 return status, None, "refused", sent[0], status
-            content = _content_from_response(payload)
+            content = _content_from_response(payload, allow_empty=cascade_leg1)
             if content is None:
                 logger.info("openclaw refused %s: missing content", utterance.utterance_id)
                 return status, None, "refused", sent[0], status

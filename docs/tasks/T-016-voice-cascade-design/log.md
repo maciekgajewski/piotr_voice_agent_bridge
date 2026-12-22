@@ -33,3 +33,4 @@
   difference). Calendar was refused 3/3 in both variants, and in B voice spent up to ~11 s
   (one run 22.8 s) before refusing. Recommendation: allow runtime+fs on voice, pending Maciej's OK.
   The 15 s Leg 1 cap bounds the slow-refusal-then-escalate path while the 5 s busy filler covers it.
+- Codex review round 2 found 0 P1 and 2 P2s: (1) empty string content on Leg 1 was rejected before parse_leg1_reply() could escalate it (fixed with allow_empty=cascade_leg1); (2) slow-trickling Connection: close response bodies could outlive Leg 1 deadline because http.client detaches conn.sock (fixed by tracking the response socket and bounding chunked reads by remaining deadline). Added regression tests for both.

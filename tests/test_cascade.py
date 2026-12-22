@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import socket
 import threading
 import time
 from typing import Any
@@ -511,3 +512,123 @@ def test_cascade_info_log_excludes_model_reason(caplog: pytest.LogCaptureFixture
     finally:
         backend.close()
         server.close()
+
+
+def test_cascade_empty_leg1_content_escalates_to_leg2() -> None:
+    on_reply, on_failure, collected = collect_events()
+    server = FakeOpenclawServer(gate_open=True)
+    server.reply_by_model = lambda p: (
+        (200, chat_completions_body(""))
+        if p["model"] == "openclaw/voice"
+        else (200, chat_completions_body("Odpowiedź po pustym Leg 1."))
+    )
+    backend = OpenclawBackend(
+        on_reply,
+        on_failure,
+        base_url=server.url,
+        api_key=Secret("tok"),
+        model="openclaw/voice",
+        escalate_model="openclaw/main",
+    )
+    try:
+        backend.submit(_utt("u-empty", "Sprawdź kalendarz"))
+        collected.wait_replies(1)
+        assert collected.replies == [("u-empty", "Odpowiedź po pustym Leg 1.")]
+        assert collected.failures == []
+        assert [p["model"] for p in server.payloads] == ["openclaw/voice", "openclaw/main"]
+    finally:
+        backend.close()
+        server.close()
+
+
+def test_cascade_slow_body_leg1_aborts_at_deadline_and_escalates() -> None:
+    """A Connection: close response that trickles body bytes must still abort at Leg 1 cap."""
+    on_reply, on_failure, collected = collect_events()
+    stop = threading.Event()
+    models_seen: list[str] = []
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(4)
+    port = int(listener.getsockname()[1])
+
+    def _serve() -> None:
+        listener.settimeout(0.2)
+        while not stop.is_set():
+            try:
+                conn, _ = listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=_handle, args=(conn,), daemon=True).start()
+
+    def _handle(conn: socket.socket) -> None:
+        try:
+            data = b""
+            conn.settimeout(2.0)
+            while b"\r\n\r\n" not in data:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                data += chunk
+            head, rest = data.split(b"\r\n\r\n", 1)
+            cl = 0
+            for line in head.decode("latin1").splitlines():
+                if line.lower().startswith("content-length:"):
+                    cl = int(line.split(":", 1)[1].strip())
+            while len(rest) < cl:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                rest += chunk
+            payload = json.loads(rest.decode("utf-8"))
+            model = str(payload.get("model", ""))
+            models_seen.append(model)
+            if model == "openclaw/voice":
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    b"Content-Length: 500\r\nConnection: close\r\n\r\n{"
+                )
+                for _ in range(100):
+                    if stop.is_set():
+                        break
+                    time.sleep(0.05)
+                    try:
+                        conn.sendall(b" ")
+                    except OSError:
+                        break
+            else:
+                body = chat_completions_body("Odpowiedź po wolnym body.")
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                    + body
+                )
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    srv = threading.Thread(target=_serve, daemon=True)
+    srv.start()
+    backend = OpenclawBackend(
+        on_reply,
+        on_failure,
+        base_url=f"http://127.0.0.1:{port}/v1/chat/completions",
+        api_key=Secret("tok"),
+        model="openclaw/voice",
+        escalate_model="openclaw/main",
+        timeout_s=10.0,
+        escalate_leg1_timeout_s=0.3,
+    )
+    try:
+        backend.submit(_utt("u-slow-body", "Kalendarz"))
+        collected.wait_replies(1, timeout_s=5.0)
+        assert collected.replies == [("u-slow-body", "Odpowiedź po wolnym body.")]
+        assert models_seen == ["openclaw/voice", "openclaw/main"]
+    finally:
+        stop.set()
+        backend.close()
+        listener.close()
+        srv.join(timeout=1.0)
