@@ -475,10 +475,24 @@ def test_timeout_holds_slot_until_http_thread_exits(
     matching the Codex P1 case where ``close()`` does not unblock the body
     read. The second submit must be refused until the stall ends.
     """
+    import http.client
+
     monkeypatch.setattr(openclaw_mod, "_abort_connections", lambda holders: None)
     ready = threading.Event()
     body_started = threading.Event()
+    stalled_in_read = threading.Event()
     release_stall = threading.Event()
+    orig_read = http.client.HTTPResponse.read
+    read_calls = 0
+
+    def _tracked_read(self: http.client.HTTPResponse, amt: int | None = None) -> bytes:
+        nonlocal read_calls
+        read_calls += 1
+        if read_calls >= 1:
+            stalled_in_read.set()
+        return orig_read(self, amt)
+
+    monkeypatch.setattr(http.client.HTTPResponse, "read", _tracked_read)
     port: list[int] = []
 
     def serve() -> None:
@@ -529,6 +543,7 @@ def test_timeout_holds_slot_until_http_thread_exits(
     try:
         backend.submit(sample_utterance("utt-stall"))
         assert body_started.wait(timeout=1.0)
+        assert stalled_in_read.wait(timeout=2.0)
         clock.advance(5.1)
         time.sleep(0.05)
         assert collected.failures == []
