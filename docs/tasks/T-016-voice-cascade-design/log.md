@@ -28,3 +28,8 @@
   for Q2–Q4; Q1 open.
 - Maciej approved the T-016 design (12:58 CET) with Q2-Q4 defaults. Implemented cascade.py, config.py, backend.py, openclaw_backend.py, docs/example config updates, and unit/integration tests in test_cascade.py.
 - Codex review round 1 found P1 (replaying HTTP 5xx from Leg 1 onto Leg 2 could double-execute side-effecting tool calls) and P2 (logging model-supplied reason verbatim at INFO). Fixed both: HTTP 5xx now fails without replay, INFO logs only fixed escalation categories with sanitized detail at DEBUG, and regression tests added.
+- Voice exec/fs A/B result (Sysadmin CLI test, 24 calls/variant; config-only, no code impact):
+  deny-as-is median 7.41 s vs. runtime+fs allowed median 7.47 s (no meaningful overall latency
+  difference). Calendar was refused 3/3 in both variants, and in B voice spent up to ~11 s
+  (one run 22.8 s) before refusing. Recommendation: allow runtime+fs on voice, pending Maciej's OK.
+  The 15 s Leg 1 cap bounds the slow-refusal-then-escalate path while the 5 s busy filler covers it.
