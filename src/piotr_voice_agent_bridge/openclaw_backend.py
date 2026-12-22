@@ -740,7 +740,8 @@ class OpenclawBackend:
                             response_format=None,
                         )
                         leg_attempts.append((sent1, obs1))
-                    escalate_reason: str | None = None
+                    escalate_category: str | None = None
+                    escalate_detail: str | None = None
                     if content1 is not None:
                         decision = parse_leg1_reply(content1)
                         if decision.kind == "ok":
@@ -752,25 +753,36 @@ class OpenclawBackend:
                                 accepted = True
                                 text = err_speech
                             else:
-                                escalate_reason = f"unknown_error:{decision.code}"
+                                escalate_category = "unknown_error"
+                                escalate_detail = decision.code
                         else:
-                            escalate_reason = decision.reason or "escalate"
+                            if decision.code == "no_tool":
+                                escalate_category = "no_tool"
+                                escalate_detail = decision.reason
+                            elif decision.reason in {
+                                "empty",
+                                "empty_speech",
+                                "refusal_phrase",
+                                "malformed",
+                                "invalid_status_type",
+                                "missing_error_code",
+                                "unknown_status",
+                                "model_escalate",
+                            }:
+                                escalate_category = decision.reason
+                            else:
+                                escalate_category = "model_escalate"
+                                escalate_detail = decision.reason
                     elif (
                         fail1 == "timeout"
                         and not self._abort.is_set()
                         and self._clock.now < clock_deadline
                         and time.monotonic() < wall_deadline
                     ):
-                        escalate_reason = "leg1_timeout"
-                    elif (
-                        fail1 == "refused"
-                        and st1 not in (401, 403)
-                        and (st1 == 0 or st1 == 200 or st1 >= 500)
-                    ):
-                        escalate_reason = f"leg1_http_{st1}"
+                        escalate_category = "leg1_timeout"
                     else:
                         failure = fail1
-                    if escalate_reason is not None:
+                    if escalate_category is not None:
                         if (
                             self._abort.is_set()
                             or self._clock.now >= clock_deadline
@@ -784,8 +796,15 @@ class OpenclawBackend:
                                 utterance.utterance_id,
                                 self._model,
                                 self._escalate_model,
-                                escalate_reason,
+                                escalate_category,
                             )
+                            if escalate_detail:
+                                logger.debug(
+                                    "Satellite[%s] escalation detail for %s: %s",
+                                    utterance.satellite,
+                                    utterance.utterance_id,
+                                    _sanitize_context_field(escalate_detail),
+                                )
                             _st2, content2, fail2, sent2, obs2 = self._run_leg(
                                 utterance,
                                 model=self._escalate_model,

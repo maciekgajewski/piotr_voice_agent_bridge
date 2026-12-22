@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import threading
 import time
 from typing import Any
@@ -451,3 +452,62 @@ def test_cascade_filler_plays_across_escalation() -> None:
             await hub.aclose()
 
     asyncio.run(_run())
+
+
+def test_cascade_does_not_replay_on_leg1_http_500() -> None:
+    on_reply, on_failure, collected = collect_events()
+    server = FakeOpenclawServer(gate_open=True)
+    server.reply_by_model = lambda _p: (500, b'{"error": {"message": "boom"}}')
+    backend = OpenclawBackend(
+        on_reply,
+        on_failure,
+        base_url=server.url,
+        api_key=Secret("tok"),
+        model="openclaw/voice",
+        escalate_model="openclaw/main",
+    )
+    try:
+        backend.submit(_utt("u-500", "Przełącz światło"))
+        collected.wait_failures(1)
+        assert collected.failures == [("u-500", "refused")]
+        assert collected.replies == []
+        assert [p["model"] for p in server.payloads] == ["openclaw/voice"]
+    finally:
+        backend.close()
+        server.close()
+
+
+def test_cascade_info_log_excludes_model_reason(caplog: pytest.LogCaptureFixture) -> None:
+    on_reply, on_failure, collected = collect_events()
+    server = FakeOpenclawServer(gate_open=True)
+    secret_reason = "private-user-detail-never-at-info"
+    server.reply_by_model = lambda p: (
+        (
+            200,
+            chat_completions_body(
+                json.dumps(
+                    {"status": "escalate", "speech": "", "code": "", "reason": secret_reason}
+                )
+            ),
+        )
+        if p["model"] == "openclaw/voice"
+        else (200, chat_completions_body("Gotowe."))
+    )
+    backend = OpenclawBackend(
+        on_reply,
+        on_failure,
+        base_url=server.url,
+        api_key=Secret("tok"),
+        model="openclaw/voice",
+        escalate_model="openclaw/main",
+    )
+    caplog.set_level(logging.INFO, logger="piotr_voice_agent_bridge.openclaw_backend")
+    try:
+        backend.submit(_utt("u-log", "Sprawdź kalendarz"))
+        collected.wait_replies(1)
+        info_text = " ".join(r.getMessage() for r in caplog.records if r.levelno >= logging.INFO)
+        assert "model_escalate" in info_text
+        assert secret_reason not in info_text
+    finally:
+        backend.close()
+        server.close()

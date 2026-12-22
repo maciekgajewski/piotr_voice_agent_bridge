@@ -27,3 +27,4 @@
   grok-developer's PATH, so no local version check. Recorded manager defaults
   for Q2–Q4; Q1 open.
 - Maciej approved the T-016 design (12:58 CET) with Q2-Q4 defaults. Implemented cascade.py, config.py, backend.py, openclaw_backend.py, docs/example config updates, and unit/integration tests in test_cascade.py.
+- Codex review round 1 found P1 (replaying HTTP 5xx from Leg 1 onto Leg 2 could double-execute side-effecting tool calls) and P2 (logging model-supplied reason verbatim at INFO). Fixed both: HTTP 5xx now fails without replay, INFO logs only fixed escalation categories with sanitized detail at DEBUG, and regression tests added.
