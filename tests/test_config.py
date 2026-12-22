@@ -731,3 +731,67 @@ webhook_url = "http://example.invalid/webhook"
     )
     with pytest.raises(ConfigError, match="must be https"):
         load_config(tmp_path)
+
+
+def test_openclaw_cascade_defaults(tmp_path: Path) -> None:
+    _write_dir(tmp_path, OPENCLAW_TOML, "OPENCLAW_TOKEN=openclaw-secret\n")
+    config = load_config(tmp_path)
+    assert config.openclaw is not None
+    assert config.openclaw.escalate_model == "openclaw/main"
+    assert config.openclaw.escalate_leg1_timeout_s == 25.0
+    assert (
+        config.openclaw.error_messages["ha_unavailable"] == "Home Assistant jest teraz niedostępny."
+    )
+    assert config.openclaw.error_messages["timeout"] == "Przekroczono czas odpowiedzi."
+
+
+def test_openclaw_escalate_model_disabled_and_same_as_model(tmp_path: Path) -> None:
+    _write_dir(
+        tmp_path,
+        'backend = "openclaw"\n\n[openclaw]\nescalate_model = ""\n',
+        "OPENCLAW_TOKEN=openclaw-secret\n",
+    )
+    cfg = load_config(tmp_path)
+    assert cfg.openclaw is not None and cfg.openclaw.escalate_model is None
+
+    _write_dir(
+        tmp_path,
+        'backend = "openclaw"\n\n[openclaw]\nmodel = "openclaw/main"\n',
+        "OPENCLAW_TOKEN=openclaw-secret\n",
+    )
+    cfg2 = load_config(tmp_path)
+    assert cfg2.openclaw is not None and cfg2.openclaw.escalate_model is None
+
+
+def test_openclaw_cascade_custom_and_invalid_config(tmp_path: Path) -> None:
+    toml = """backend = "openclaw"
+
+[openclaw]
+model = "openclaw/voice"
+escalate_model = "openclaw/astra"
+escalate_leg1_timeout_s = 12.5
+
+[openclaw.error_messages]
+ha_unavailable = "HA padło."
+custom_err = "Błąd własny."
+"""
+    _write_dir(tmp_path, toml, "OPENCLAW_TOKEN=openclaw-secret\n")
+    cfg = load_config(tmp_path)
+    assert cfg.openclaw is not None
+    assert cfg.openclaw.escalate_model == "openclaw/astra"
+    assert cfg.openclaw.escalate_leg1_timeout_s == 12.5
+    assert cfg.openclaw.error_messages["ha_unavailable"] == "HA padło."
+    assert cfg.openclaw.error_messages["custom_err"] == "Błąd własny."
+    assert cfg.openclaw.error_messages["timeout"] == "Przekroczono czas odpowiedzi."
+
+    for bad in (
+        'backend = "openclaw"\n[openclaw]\nescalate_model = "bad"\n',
+        'backend = "openclaw"\n[openclaw]\nescalate_leg1_timeout_s = 0\n',
+        'backend = "openclaw"\n[openclaw]\nescalate_leg1_timeout_s = 85\n',
+        'backend = "openclaw"\n[openclaw]\nescalate_leg1_timeout_s = true\n',
+        'backend = "openclaw"\n[openclaw]\nerror_messages = "bad"\n',
+        'backend = "openclaw"\n[openclaw.error_messages]\nha_unavailable = "   "\n',
+    ):
+        _write_dir(tmp_path, bad, "OPENCLAW_TOKEN=openclaw-secret\n")
+        with pytest.raises(ConfigError):
+            load_config(tmp_path)
