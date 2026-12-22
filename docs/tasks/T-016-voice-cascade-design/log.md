@@ -18,3 +18,11 @@
   evaluation + live A/B proposal for restoring `exec`/`fs` tools on `voice`.
 - Skipped editing `docs/tasks/README.md` to avoid conflicting with uncommitted
   T-011 changes in the main clone's working tree.
+- Follow-up research (read-only): ModelRouter PR #54562 closed unmerged
+  (2026-04-28), so not in 2026.12.15 (`5a832c2` = tag `v2026.12.15`); its signals
+  are retries/tool calls/context/errors and it swaps models within one agent.
+  claw-llm-router is a prompt pre-classifier provider proxy (port 8401) that edits
+  openclaw.json. Issue #4658 closed not_planned. None covers a fluent refusal or
+  cross-agent tools; kept the bridge cascade. `openclaw` CLI is not on
+  grok-developer's PATH, so no local version check. Recorded manager defaults
+  for Q2–Q4; Q1 open.

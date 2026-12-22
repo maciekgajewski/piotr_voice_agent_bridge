@@ -31,6 +31,35 @@ latency.
 | Per-agent instructions when `voice` shares `main`'s workspace | **Verified:** `agents.entries.<id>` has no `systemPrompt` key; workspace files (`AGENTS.md`) are shared when `workspace` is shared, while a non-default agent may set its own `workspace` ([Per-agent entries](https://docs.openclaw.ai/gateway/config-agents/entries-and-multi-agent), [Agent workspace](https://docs.openclaw.ai/concepts/agent-workspace)). Callers on `/v1/chat/completions` can pass per-request `role: "system"` messages. | None (bridge already sends `role: "system"` per request). |
 | Tool groups `group:runtime` / `group:fs` | **Verified:** `group:runtime` = `exec`, `process`, `code_execution` (3 tools); `group:fs` = `read`, `write`, `edit`, `apply_patch` (4 tools) ([Config — tools](https://docs.openclaw.ai/gateway/config-tools)). | Actual TTFT and tool-wandering latency impact on `gpt-5.6-luna`. |
 
+## Off-the-shelf routing options (checked 2026-12-22, read-only)
+
+Installed OpenClaw: 2026.12.15 (`5a832c2`, per the manager). GitHub compare shows
+`5a832c2` is identical to tag `v2026.12.15` (released 2026-12-18). Verified = read
+in upstream source/PR/issue/README; inferred = our reading of the design.
+
+| Option | In our install? | Escalates on a refusal with no error/tool call? | Reaches `main`'s tools? | Latency |
+|---|---|---|---|---|
+| **ModelRouter** ([PR #54562](https://github.com/openclaw/openclaw/pull/54562), described in [ClawBase blog](https://clawbase.to/blog/openclaw-model-routing)) | **No (verified):** PR closed **unmerged** 2026-04-28 (`merged: false`, no merge commit), so it is not in any release incl. 2026.12.15. | **No (verified from PR):** `SignalCollector` tracks retry count, tool calls, context growth and errors; a fluent "nie mam dostępu do zegara" trips none of them. | **No (verified from PR):** tiers only swap the *model* inside one agent's run; tool policy stays the agent's. | n/a (not available) |
+| **claw-llm-router** ([repo](https://github.com/donnfelker/claw-llm-router)) | No (third-party plugin, not installed). | **No (verified):** rule-based classifier scores the *prompt* before any answer; it never sees the reply. | **No (verified):** it is a provider proxy (local port 8401) that picks a backend *model*; the OpenClaw agent and its tool policy are unchanged. | Classifier is local and cheap (inferred: ms), but it is an extra in-process HTTP hop, needs per-provider API keys, and **rewrites openclaw.json at startup** (README warning). |
+| **Issue [#4658](https://github.com/openclaw/openclaw/issues/4658)** (complexity-based routing) | n/a | n/a | n/a | **Closed as `not_planned`** (2026-02-01). It proposed a cheap router model scoring the query 1–10 (a pre-classifier). Not built upstream. |
+| Native `model.fallbacks` (see above) | Yes | No (hard failures only) | No (same agent) | none |
+
+**Recommendation:** keep the bridge cascade. No off-the-shelf option covers our case:
+the failure we see is a *fluent refusal* by an agent that lacks a tool, and every
+available mechanism either (a) reacts only to errors/retries/tool-call counts, or
+(b) classifies the prompt before answering, and all of them swap the *model* within
+one agent rather than handing off to an agent with different tools. Only a caller
+that reads the answer (status/refusal) and re-sends to another agent id fixes it;
+the bridge already owns that call. Revisit if upstream ships answer-aware,
+cross-agent escalation.
+
+## Defaults set by the manager (pending Maciej's design review)
+
+- Q2: escalate to `openclaw/main`.
+- Q3: on escalation, pass the last 2–3 turns from that satellite to Leg 2.
+- Q4: the default Polish error messages are fine.
+- Q1 (exec/fs A/B on `voice`) stays open, waiting on Maciej's OK.
+
 ## Decision
 
 ### 1. Two-stage bridge cascade (no pre-classifier)
