@@ -1,6 +1,6 @@
 # T-016: Voice escalation cascade and local time injection (design)
 
-**Status:** Design only — awaiting Maciej's review before any code or OpenClaw changes.
+**Status:** Design approved by Maciej (2026-12-22) and implemented.
 
 ## Context
 
@@ -81,16 +81,18 @@ Bridge dispatch on Leg 1's response:
 - `status == "ok"` with non-empty `speech` → speak `speech` immediately.
 - `status == "escalate"` (or `status == "error"` with `code == "no_tool"`) →
   unconditionally re-send the same utterance and context to **Leg 2**
-  (`openclaw.escalate_model`, e.g. `openclaw/main`, optional in `config.toml`; if
-  omitted, escalation is disabled). Leg 2 returns plain Polish speech as today.
+  (`openclaw.escalate_model`, optional in `config.toml`; defaults to
+  `"openclaw/main"`, set `""` to opt out / disable escalation, also disabled if
+  equal to `openclaw.model`). Leg 2 returns plain Polish speech as today.
 - `status == "error"` with a terminal code (`ha_unavailable`, `timeout`) → speak a
   fixed short Polish message from a small table in the bridge (avoiding a futile
   Leg 2 retry when Home Assistant itself is unreachable).
-- **Fallback on malformed output or refusal:** if Leg 1's output fails to parse,
-  omits `speech`, or matches a small deterministic Polish refusal table (e.g.
-  `"nie mam dostępu"`, `"nie mogę tego sprawdzić"`, `"nie mam narzędzia"`), treat
-  it as `escalate` when `escalate_model` is configured (otherwise speak the raw
-  text as today).
+- **Fallback on malformed output or refusal:** only syntactically broken
+  structured output (starting with `{`, a code fence, or `STATUS:` that fails to
+  parse) or empty `speech` counts as malformed and escalates. Plain Polish text
+  is spoken as `ok`, unless it matches a small deterministic Polish refusal table
+  (e.g. `"nie mam dostępu"`, `"nie mogę tego sprawdzić"`, `"nie mam narzędzi"`),
+  in which case it escalates when `escalate_model` is configured.
 
 **Structured-output transport:**
 
@@ -111,9 +113,12 @@ Bridge dispatch on Leg 1's response:
   reply arrives, never overlapping reply audio.
 - **Single 85 s deadline / 90 s core fallback:** one wall-clock deadline from
   `submit` covers queue wait + Leg 1 + Leg 2. Leg 1 is capped at a shorter timeout
-  (e.g. `escalate_leg1_timeout_s = 15`, configurable) so a slow Leg 1 leaves budget
+  (`escalate_leg1_timeout_s = 25`, configurable) so a slow Leg 1 leaves budget
   for Leg 2 (`remaining = 85 - elapsed`). If Leg 1 times out and escalation is
-  configured, escalate within the remaining budget.
+  configured, escalate within the remaining budget. Trade-off: escalating after a
+  Leg 1 timeout can replay a side-effecting tool call if Leg 1 had already begun
+  executing it; the 25 s default keeps normal HA lights (11–13 s) and weather
+  (14 s) well inside Leg 1 while still bounding slow calendar refusals.
 - **T-013 (per-device sessions, FIFO queue, speaker change):**
   - Both legs run inside the same per-device FIFO turn, so Leg 2 never races with
     the next utterance on that satellite.
@@ -214,10 +219,10 @@ and `read` (2 tools instead of 7).
 
 | Path | Expected wall time | Busy filler (5 s) | Deadline |
 |---|---|---|---|
-| Local time / simple fact / HA light on `voice` | 1.5–4 s | Usually none | 15 s (Leg 1 cap) |
-| Calendar / CLI on `voice` (if `exec` enabled) | 3–6 s | 0–1 filler | 15 s (Leg 1 cap) |
+| Local time / simple fact / HA light on `voice` | 1.5–4 s | Usually none | 25 s (Leg 1 cap) |
+| Calendar / CLI on `voice` (if `exec` enabled) | 3–6 s | 0–1 filler | 25 s (Leg 1 cap) |
 | Escalated `voice` → `main` | 1–3 s (Leg 1) + 5–12 s (Leg 2) = 6–15 s | 1–2 fillers | 85 s total (90 s core fallback) |
-| Terminal `error` code from `voice` | 1.5–3 s | None | 15 s |
+| Terminal `error` code from `voice` | 1.5–3 s | None | 25 s |
 
 ## Test plan
 

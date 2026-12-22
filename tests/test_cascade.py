@@ -115,9 +115,20 @@ def _utt(
             "STATUS: ok\nNie mogę tego sprawdzić bez narzędzia.",
             Leg1Decision(kind="escalate", reason="refusal_phrase"),
         ),
-        ("Zwykły tekst bez formatu.", Leg1Decision(kind="escalate", reason="malformed")),
+        (
+            "Zwykły tekst bez formatu.",
+            Leg1Decision(kind="ok", speech="Zwykły tekst bez formatu."),
+        ),
+        (
+            "Przepraszam, nie mam dostępu do kalendarza.",
+            Leg1Decision(kind="escalate", reason="refusal_phrase"),
+        ),
         ("", Leg1Decision(kind="escalate", reason="empty")),
         ("{not-json", Leg1Decision(kind="escalate", reason="malformed")),
+        ("```json\n{not-json\n```", Leg1Decision(kind="escalate", reason="malformed")),
+        ("```json\nunclosed", Leg1Decision(kind="escalate", reason="malformed")),
+        ("STATUS: bogus\nHalo", Leg1Decision(kind="escalate", reason="malformed")),
+        ("STATUS:", Leg1Decision(kind="escalate", reason="malformed")),
     ],
 )
 def test_parse_leg1_reply(raw: str, expected: Leg1Decision) -> None:
@@ -632,3 +643,302 @@ def test_cascade_slow_body_leg1_aborts_at_deadline_and_escalates() -> None:
         backend.close()
         listener.close()
         srv.join(timeout=1.0)
+
+
+def test_cascade_defaults_and_settings_consistency() -> None:
+    from piotr_voice_agent_bridge.cascade import DEFAULT_ESCALATE_LEG1_TIMEOUT_S
+
+    assert DEFAULT_ESCALATE_LEG1_TIMEOUT_S == 25.0
+    settings = OpenclawSettings(
+        base_url="http://127.0.0.1:18789/v1/chat/completions",
+        model="openclaw/voice",
+        timeout_seconds=85.0,
+        api_key=Secret("tok"),
+    )
+    assert settings.escalate_model == "openclaw/main"
+    assert settings.escalate_leg1_timeout_s == 25.0
+
+
+def test_cascade_plain_polish_leg1_speaks_without_escalating() -> None:
+    on_reply, on_failure, collected = collect_events()
+    server = FakeOpenclawServer(gate_open=True)
+    server.reply_by_model = lambda _p: (
+        200,
+        chat_completions_body("Światło w kuchni zostało włączone."),
+    )
+    backend = OpenclawBackend(
+        on_reply,
+        on_failure,
+        base_url=server.url,
+        api_key=Secret("tok"),
+        model="openclaw/voice",
+        escalate_model="openclaw/main",
+    )
+    try:
+        backend.submit(_utt("u-plain", "Włącz światło"))
+        collected.wait_replies(1)
+        assert collected.replies == [("u-plain", "Światło w kuchni zostało włączone.")]
+        assert [p["model"] for p in server.payloads] == ["openclaw/voice"]
+    finally:
+        backend.close()
+        server.close()
+
+
+def test_post_with_deadline_returns_populated_result_at_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import piotr_voice_agent_bridge.openclaw_backend as oc_mod
+
+    clock = TestClock()
+    on_reply, on_failure, _collected = collect_events()
+    backend = OpenclawBackend(
+        on_reply,
+        on_failure,
+        base_url="http://127.0.0.1:18789/v1/chat/completions",
+        api_key=Secret("tok"),
+        model="openclaw/voice",
+        escalate_model="openclaw/main",
+        clock=clock,
+    )
+
+    def _fake_post_once(*_args: object, **_kwargs: object) -> tuple[int, bytes]:
+        clock.advance(25.0)
+        return 200, chat_completions_body("Gotowe.")
+
+    monkeypatch.setattr(oc_mod, "post_chat_completions", _fake_post_once)
+    try:
+        status, raw = backend._post_with_deadline(
+            _utt("u-race", "Test"),
+            clock.now + 25.0,
+            [],
+            model="openclaw/voice",
+            session_key="voice-pe-01-20261222T120000Z",
+            speaker_change_note=None,
+            wall_ts=1797939900.0,
+            cascade_leg1=True,
+            recent_turns=(),
+            response_format=None,
+            wall_deadline=time.monotonic() + 25.0,
+            sent=[True],
+            observed_status=[0],
+        )
+        assert status == 200
+        assert b"Gotowe." in raw
+    finally:
+        backend.close()
+
+
+def test_post_once_closes_response_on_non_200_and_oversize(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import http.client
+
+    import piotr_voice_agent_bridge.openclaw_backend as oc_mod
+
+    closed_flags: list[bool] = []
+
+    class _FakeResponse:
+        def __init__(self, status: int, chunks: list[bytes]) -> None:
+            self.status = status
+            self._chunks = list(chunks)
+            self.fp = None
+
+        def read(self, _n: int) -> bytes:
+            return self._chunks.pop(0) if self._chunks else b""
+
+        def getheader(self, _name: str) -> str | None:
+            return None
+
+        def close(self) -> None:
+            closed_flags.append(True)
+
+    responses: list[_FakeResponse] = [
+        _FakeResponse(503, []),
+        _FakeResponse(200, [b"x" * 2048]),
+    ]
+
+    class _FakeSock:
+        def settimeout(self, _t: float) -> None:
+            pass
+
+    class _FakeConn:
+        def __init__(self, *_a: object, **_kw: object) -> None:
+            self.sock = _FakeSock()
+
+        def connect(self) -> None:
+            pass
+
+        def request(self, *_a: object, **_kw: object) -> None:
+            pass
+
+        def getresponse(self) -> _FakeResponse:
+            return responses.pop(0)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(http.client, "HTTPConnection", _FakeConn)
+    clock = TestClock()
+    st, body = oc_mod.post_chat_completions(
+        "http://127.0.0.1:18789/v1/chat/completions",
+        {"model": "openclaw/voice"},
+        Secret("tok"),
+        clock.now + 10.0,
+        clock=clock,
+        conn_holder=[],
+    )
+    assert (st, body) == (503, b"")
+    assert len(closed_flags) == 1
+
+    with pytest.raises(oc_mod._OversizeReply):
+        oc_mod.post_chat_completions(
+            "http://127.0.0.1:18789/v1/chat/completions",
+            {"model": "openclaw/voice"},
+            Secret("tok"),
+            clock.now + 10.0,
+            clock=clock,
+            conn_holder=[],
+            max_body=100,
+        )
+    assert len(closed_flags) == 2
+
+
+def test_cascade_per_device_fifo_order_behind_escalation() -> None:
+    on_reply, on_failure, collected = collect_events()
+    server = FakeOpenclawServer(gate_open=True)
+    events: list[str] = []
+    leg2_started = threading.Event()
+    release_leg2 = threading.Event()
+
+    def _handler(payload: dict[str, object]) -> tuple[int, bytes]:
+        model = str(payload["model"])
+        msgs = payload["messages"]
+        assert isinstance(msgs, list)
+        user_text = str(msgs[-1]["content"])
+        events.append(f"{user_text}:{model}")
+        if user_text == "Pytanie 1" and model == "openclaw/voice":
+            return 200, chat_completions_body(
+                json.dumps({"status": "escalate", "speech": "", "code": "", "reason": "complex"})
+            )
+        if user_text == "Pytanie 1" and model == "openclaw/main":
+            leg2_started.set()
+            release_leg2.wait(timeout=5.0)
+            return 200, chat_completions_body("Odpowiedź 1.")
+        return 200, chat_completions_body(
+            json.dumps({"status": "ok", "speech": "Odpowiedź 2.", "code": "", "reason": ""})
+        )
+
+    server.reply_by_model = _handler
+    backend = OpenclawBackend(
+        on_reply,
+        on_failure,
+        base_url=server.url,
+        api_key=Secret("tok"),
+        model="openclaw/voice",
+        escalate_model="openclaw/main",
+    )
+    try:
+        backend.submit(_utt("u1", "Pytanie 1"))
+        assert leg2_started.wait(timeout=3.0)
+        backend.submit(_utt("u2", "Pytanie 2"))
+        time.sleep(0.1)
+        assert events == ["Pytanie 1:openclaw/voice", "Pytanie 1:openclaw/main"]
+        release_leg2.set()
+        collected.wait_replies(2)
+        assert collected.replies == [("u1", "Odpowiedź 1."), ("u2", "Odpowiedź 2.")]
+        assert events == [
+            "Pytanie 1:openclaw/voice",
+            "Pytanie 1:openclaw/main",
+            "Pytanie 2:openclaw/voice",
+        ]
+    finally:
+        release_leg2.set()
+        backend.close()
+        server.close()
+
+
+def test_cascade_session_rollback_undelivered_vs_leg1_timeout() -> None:
+    on_reply, on_failure, collected = collect_events()
+    server = FakeOpenclawServer(gate_open=True)
+    call_count = 0
+
+    def _handler_a(payload: dict[str, object]) -> tuple[int, bytes]:
+        nonlocal call_count
+        call_count += 1
+        if call_count <= 2:
+            return 400, b'{"error": "bad request"}'
+        return 200, chat_completions_body("Odpowiedź po rollbacku.")
+
+    server.reply_by_model = _handler_a
+    clock = TestClock()
+    backend = OpenclawBackend(
+        on_reply,
+        on_failure,
+        base_url=server.url,
+        api_key=Secret("tok"),
+        model="openclaw/voice",
+        escalate_model="openclaw/main",
+        clock=clock,
+    )
+    try:
+        backend.submit(_utt("u-fail", "Hej", speaker="Maciek"))
+        collected.wait_failures(1)
+        assert collected.failures == [("u-fail", "refused")]
+        clock.advance(5.0)
+        backend.submit(_utt("u-next", "Hej znowu", speaker="Iza"))
+        collected.wait_replies(1)
+        assert server.payloads[2]["user"] != server.payloads[0]["user"]
+        msgs_a = server.payloads[2]["messages"]
+        assert isinstance(msgs_a, list)
+        sys_msg = str(msgs_a[0]["content"])
+        assert "Speaker changed:" not in sys_msg
+    finally:
+        backend.close()
+        server.close()
+
+    on_reply2, on_failure2, collected2 = collect_events()
+    server2 = FakeOpenclawServer(gate_open=True)
+    leg1_started = threading.Event()
+    release_leg1 = threading.Event()
+
+    def _handler_b(payload: dict[str, object]) -> tuple[int, bytes]:
+        if payload["model"] == "openclaw/voice" and not leg1_started.is_set():
+            leg1_started.set()
+            release_leg1.wait(timeout=5.0)
+            return 200, chat_completions_body("Za późno.")
+        if payload["model"] == "openclaw/main":
+            return 400, b'{"error": "bad request"}'
+        return 200, chat_completions_body("Odpowiedź zachowanej sesji.")
+
+    server2.reply_by_model = _handler_b
+    clock2 = TestClock()
+    backend2 = OpenclawBackend(
+        on_reply2,
+        on_failure2,
+        base_url=server2.url,
+        api_key=Secret("tok"),
+        model="openclaw/voice",
+        escalate_model="openclaw/main",
+        timeout_s=85.0,
+        escalate_leg1_timeout_s=10.0,
+        clock=clock2,
+    )
+    try:
+        backend2.submit(_utt("u-to", "Kalendarz", speaker="Maciek"))
+        assert leg1_started.wait(timeout=2.0)
+        clock2.advance(11.0)
+        collected2.wait_failures(1)
+        assert collected2.failures == [("u-to", "refused")]
+        release_leg1.set()
+        clock2.advance(5.0)
+        backend2.submit(_utt("u-after", "Pogoda", speaker="Iza"))
+        collected2.wait_replies(1)
+        assert server2.payloads[-1]["user"] == server2.payloads[0]["user"]
+        msgs_b = server2.payloads[-1]["messages"]
+        assert isinstance(msgs_b, list)
+        sys_msg2 = str(msgs_b[0]["content"])
+        assert "Speaker changed: now Iza (previously Maciek)." in sys_msg2
+    finally:
+        release_leg1.set()
+        backend2.close()
+        server2.close()

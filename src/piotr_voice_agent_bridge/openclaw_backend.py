@@ -357,6 +357,7 @@ def post_chat_completions(
     else:
         conn = http.client.HTTPConnection(host, port, timeout=left)
     conn_holder.append(conn)
+    response: http.client.HTTPResponse | None = None
     try:
         conn.connect()
         left = remaining()
@@ -393,6 +394,11 @@ def post_chat_completions(
             raise OSError("openclaw is unreachable") from None
         raise OSError("openclaw is unreachable") from None
     finally:
+        if response is not None:
+            try:
+                response.close()
+            except OSError:
+                pass
         try:
             conn.close()
         except OSError:
@@ -976,13 +982,15 @@ class OpenclawBackend:
                 break
         if result:
             observed_status[0] = result[0][0]
-        if expired() or self._abort.is_set():
+        if self._abort.is_set():
+            raise TimeoutError("openclaw POST timed out")
+        if result:
+            return result[0]
+        if expired():
             raise TimeoutError("openclaw POST timed out")
         if errors:
             raise errors[0]
-        if not result:
-            raise TimeoutError("openclaw POST timed out")
-        return result[0]
+        raise TimeoutError("openclaw POST timed out")
 
     def _emit_failure_for_test(self, utterance_id: str, kind: FailureKind) -> None:
         """Test hook used by the contract suite after the request is in flight."""

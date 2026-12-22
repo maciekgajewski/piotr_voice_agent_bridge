@@ -88,7 +88,7 @@ class OpenclawSettings:
     timeout_seconds: float
     api_key: Secret
     session_idle_seconds: float = DEFAULT_OPENCLAW_SESSION_IDLE_S
-    escalate_model: str | None = None
+    escalate_model: str | None = DEFAULT_OPENCLAW_ESCALATE_MODEL
     escalate_leg1_timeout_s: float = DEFAULT_OPENCLAW_ESCALATE_LEG1_TIMEOUT_S
     error_messages: Mapping[str, str] = field(default_factory=lambda: dict(DEFAULT_ERROR_MESSAGES))
 

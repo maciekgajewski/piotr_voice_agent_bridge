@@ -738,7 +738,7 @@ def test_openclaw_cascade_defaults(tmp_path: Path) -> None:
     config = load_config(tmp_path)
     assert config.openclaw is not None
     assert config.openclaw.escalate_model == "openclaw/main"
-    assert config.openclaw.escalate_leg1_timeout_s == 15.0
+    assert config.openclaw.escalate_leg1_timeout_s == 25.0
     assert (
         config.openclaw.error_messages["ha_unavailable"] == "Home Assistant jest teraz niedostępny."
     )

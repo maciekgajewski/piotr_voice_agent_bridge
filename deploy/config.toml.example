@@ -28,8 +28,8 @@ websocket_url = "ws://127.0.0.1:8750/ws"
 # "openclaw/main". Set to "" to disable escalation (or if model is already
 # openclaw/main).
 # escalate_model = "openclaw/main"
-# Optional. Leg 1 timeout cap in seconds (< 85). Default 15.
-# escalate_leg1_timeout_s = 15
+# Optional. Leg 1 timeout cap in seconds (< 85). Default 25.
+# escalate_leg1_timeout_s = 25
 # Optional. Spoken Polish replies for terminal error codes from Leg 1:
 # [openclaw.error_messages]
 # ha_unavailable = "Home Assistant jest teraz niedostępny."

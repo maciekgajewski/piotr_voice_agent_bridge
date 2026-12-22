@@ -12,7 +12,7 @@ from typing import Literal
 from zoneinfo import ZoneInfo
 
 DEFAULT_ESCALATE_MODEL = "openclaw/main"
-DEFAULT_ESCALATE_LEG1_TIMEOUT_S = 15.0
+DEFAULT_ESCALATE_LEG1_TIMEOUT_S = 25.0
 MAX_ESCALATION_CONTEXT_TURNS = 3
 MAX_CONTEXT_TURN_LEN = 200
 LOCAL_TIMEZONE = ZoneInfo("Europe/Warsaw")
@@ -64,7 +64,6 @@ _REFUSAL_PHRASES = (
     "nie mam dostepu",
     "nie moge tego sprawdzic",
     "nie moge sprawdzic",
-    "nie mam narzedzia",
     "nie mam narzedzi",
     "brak narzedzia",
     "nie jestem w stanie sprawdzic",
@@ -165,46 +164,67 @@ def _decide_fields(status: str, speech: str, code: str, reason: str) -> Leg1Deci
     return Leg1Decision(kind="escalate", reason="unknown_status")
 
 
+def _parse_json_object(candidate: str) -> Leg1Decision:
+    try:
+        parsed = json.loads(candidate)
+    except json.JSONDecodeError:
+        return Leg1Decision(kind="escalate", reason="malformed")
+    if not isinstance(parsed, dict):
+        return Leg1Decision(kind="escalate", reason="malformed")
+    raw_status = parsed.get("status")
+    raw_speech = parsed.get("speech", "")
+    raw_code = parsed.get("code", "")
+    raw_reason = parsed.get("reason", "")
+    if not isinstance(raw_status, str):
+        return Leg1Decision(kind="escalate", reason="invalid_status_type")
+    speech_str = raw_speech if isinstance(raw_speech, str) else ""
+    code_str = raw_code if isinstance(raw_code, str) else ""
+    reason_str = raw_reason if isinstance(raw_reason, str) else ""
+    return _decide_fields(raw_status, speech_str, code_str, reason_str)
+
+
 def parse_leg1_reply(raw_text: str) -> Leg1Decision:
-    """Parse a Leg 1 reply (JSON or tagged STATUS prefix). Malformed -> escalate."""
+    """Parse a Leg 1 reply (JSON, tagged STATUS prefix, or plain Polish speech).
+
+    Syntactically broken structured output (starting with ``{``, a code fence,
+    or ``STATUS:``) escalates as ``malformed``. Plain Polish text is spoken as
+    ``ok`` unless it matches the refusal phrase table.
+    """
     stripped = raw_text.strip()
     if not stripped:
         return Leg1Decision(kind="escalate", reason="empty")
 
-    # 1. JSON (optionally fenced)
-    json_candidate = stripped
-    fence_match = _FENCE_RE.match(stripped)
-    if fence_match is not None:
-        json_candidate = fence_match.group(1).strip()
-    if json_candidate.startswith("{"):
-        try:
-            parsed = json.loads(json_candidate)
-        except json.JSONDecodeError:
-            parsed = None
-        if isinstance(parsed, dict):
-            raw_status = parsed.get("status")
-            raw_speech = parsed.get("speech", "")
-            raw_code = parsed.get("code", "")
-            raw_reason = parsed.get("reason", "")
-            if not isinstance(raw_status, str):
-                return Leg1Decision(kind="escalate", reason="invalid_status_type")
-            speech_str = raw_speech if isinstance(raw_speech, str) else ""
-            code_str = raw_code if isinstance(raw_code, str) else ""
-            reason_str = raw_reason if isinstance(raw_reason, str) else ""
-            return _decide_fields(raw_status, speech_str, code_str, reason_str)
+    # 1. Fenced JSON block
+    if stripped.startswith("```"):
+        fence_match = _FENCE_RE.match(stripped)
+        if fence_match is None:
+            return Leg1Decision(kind="escalate", reason="malformed")
+        inner = fence_match.group(1).strip()
+        if not inner.startswith("{"):
+            return Leg1Decision(kind="escalate", reason="malformed")
+        return _parse_json_object(inner)
 
-    # 2. Tagged prefix fallback: STATUS: ok | escalate | error:<code>
+    # 2. Raw JSON object
+    if stripped.startswith("{"):
+        return _parse_json_object(stripped)
+
+    # 3. Tagged prefix fallback: STATUS: ok | escalate | error:<code>
     first_line, _, rest = stripped.partition("\n")
-    tag_match = _TAG_RE.match(first_line.strip())
-    if tag_match is not None:
+    first_stripped = first_line.strip()
+    if first_stripped.lower().startswith("status:"):
+        tag_match = _TAG_RE.match(first_stripped)
+        if tag_match is None:
+            return Leg1Decision(kind="escalate", reason="malformed")
         full_tag = tag_match.group(1).lower()
         err_code = tag_match.group(2) or ""
         if full_tag.startswith("error"):
             return _decide_fields("error", rest, err_code, "")
         return _decide_fields(full_tag, rest, "", "")
 
-    # 3. Plain text / malformed output -> escalate per design
-    return Leg1Decision(kind="escalate", reason="malformed")
+    # 4. Plain text: escalate on refusal phrase, otherwise speak as ok
+    if is_refusal_phrase(stripped):
+        return Leg1Decision(kind="escalate", reason="refusal_phrase")
+    return Leg1Decision(kind="ok", speech=stripped)
 
 
 def resolve_error_speech(code: str, error_messages: Mapping[str, str]) -> str | None:
